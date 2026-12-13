@@ -670,6 +670,63 @@ class YTMusicClient:
             while len(self._url_cache) > self._max_url_cache:
                 self._url_cache.popitem(last=False)
 
+    def _probe_stream_url(self, url: str, headers: dict[str, str]) -> bool:
+        """Fast 20ms IPv4 Range probe to verify a resolved CDN URL doesn't return HTTP 403."""
+        import urllib.request
+
+        req_hdrs = {
+            "User-Agent": headers.get("User-Agent") or "Mozilla/5.0",
+            "Accept": "*/*",
+            "Range": "bytes=0-1023",
+        }
+        req = urllib.request.Request(url, headers=req_hdrs, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                return resp.status in (200, 206)
+        except Exception:
+            return False
+
+    def _pick_working_format(self, info: dict[str, Any]) -> tuple[str, float, dict[str, str]] | None:
+        dur = float(info.get("duration") or 0)
+        candidates: list[tuple[str, dict[str, str]]] = []
+        seen_urls: set[str] = set()
+
+        # 1. Primary selected format from yt_dlp
+        primary_url = str(info.get("url") or "")
+        if primary_url:
+            seen_urls.add(primary_url)
+            hdrs = info.get("http_headers") if isinstance(info.get("http_headers"), dict) else {}
+            candidates.append((primary_url, {str(k): str(v) for k, v in hdrs.items()}))
+
+        # 2. Fallback audio-only HTTPS formats sorted by preference (non-TVHTML5 first, highest abr)
+        fmts = info.get("formats") or []
+        aud_fmts = [
+            f for f in fmts
+            if isinstance(f, dict)
+            and f.get("url")
+            and f.get("protocol") in ("https", "http")
+            and f.get("acodec") not in (None, "none")
+            and f.get("vcodec") in (None, "none")
+        ]
+        aud_fmts.sort(
+            key=lambda f: (
+                0 if "c=TVHTML5" in str(f.get("url") or "") else 1,
+                float(f.get("abr") or f.get("tbr") or 0),
+            ),
+            reverse=True,
+        )
+        for f in aud_fmts:
+            u = str(f.get("url") or "")
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                hdrs = f.get("http_headers") if isinstance(f.get("http_headers"), dict) else {}
+                candidates.append((u, {str(k): str(v) for k, v in hdrs.items()}))
+
+        for u, hdrs in candidates[:4]:
+            if self._probe_stream_url(u, hdrs):
+                return u, dur, hdrs
+        return None
+
     def _extract_stream_info(self, track_path: str) -> tuple[str, float, dict[str, str]]:
         # Fast path: warm in-process yt_dlp (~0.9s vs ~8.2s full download!)
         ydl = self._get_thread_ydl()
@@ -678,11 +735,32 @@ class YTMusicClient:
             if isinstance(info, dict):
                 if info.get("entries"):
                     info = next((e for e in info["entries"] if e), None) or info
-                url = str(info.get("url") or "")
-                if url:
-                    dur = float(info.get("duration") or 0)
-                    hdrs = info.get("http_headers") if isinstance(info.get("http_headers"), dict) else {}
-                    return url, dur, {str(k): str(v) for k, v in hdrs.items()}
+                picked = self._pick_working_format(info)
+                if picked is not None:
+                    return picked
+
+            # If default client handed back a 403/PO-gated TVHTML5 URL, retry explicitly with visionos/web.
+            mod = _get_ytdlp_module()
+            if mod is not None and extract_video_id(track_path):
+                try:
+                    retry_ydl = mod.YoutubeDL(
+                        {
+                            "format": "bestaudio[protocol=https]/bestaudio/best",
+                            "quiet": True,
+                            "no_warnings": True,
+                            "noplaylist": True,
+                            "source_address": "0.0.0.0",
+                            "socket_timeout": 12,
+                            "extractor_args": {"youtube": {"player_client": ["visionos", "web"]}},
+                        }
+                    )
+                    info2 = retry_ydl.extract_info(track_path, download=False)
+                    if isinstance(info2, dict):
+                        picked2 = self._pick_working_format(info2)
+                        if picked2 is not None:
+                            return picked2
+                except Exception:
+                    pass
 
         # Fallback: subprocess yt-dlp -g (if yt-dlp is a standalone binary)
         ytdlp = shutil.which("yt-dlp")

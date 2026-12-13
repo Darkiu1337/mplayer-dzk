@@ -681,17 +681,7 @@ BarWidget {
               sungWidth = Math.max(0, lyricBox.rawTextWidth * root.demoLyricProgress)
               return
             }
-            if (!root.player) {
-              sungWidth = 0
-              return
-            }
-            // Drive the service clock at native vsync rate so line transitions
-            // happen on the exact display frame (zero timer-poll delay).
-            var exact = root.player.exactPosition()
-            if (root.player.playing && !root.player.scrubbing && !root.player.audioBuffering) {
-              root.player.position = exact
-            }
-            if (!root.hasLiveLyric) {
+            if (!root.player || !root.hasLiveLyric) {
               sungWidth = 0
               return
             }
@@ -705,7 +695,7 @@ BarWidget {
             var nextStart = (idx + 1 < lines.length)
               ? Number(lines[idx + 1].start || 0)
               : (root.duration > Number(line.start || 0) ? root.duration : 0)
-            var pos = exact + root.player.effectiveLyricsOffsetSec
+            var pos = root.player.exactPosition() + root.player.effectiveLyricsOffsetSec
             var px = Model.linePixelSweep(line, wordPixelSegs, lyricBox.rawTextWidth, pos, nextStart, root.duration)
             sungWidth = px
 
@@ -751,7 +741,12 @@ BarWidget {
               && !Style.reduceMotion && !!root.player && root.player.lyricsSynced
               && !root.player.audioBuffering && !root.player.scrubbing
               && (!root.bar || !root.bar.barHidden) && !root.underFullscreen
-            onTriggered: barLyricText.updateLyricFrame(frameTime)
+            onTriggered: {
+              if (root.player && root.player.playing && !root.player.scrubbing && !root.player.audioBuffering) {
+                root.player.position = root.player.exactPosition()
+              }
+              barLyricText.updateLyricFrame(frameTime)
+            }
           }
 
           Connections {

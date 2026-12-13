@@ -135,6 +135,7 @@ class MpvClient:
         self._devices_list: list[dict[str, Any]] = []
         self._stream_error: str = ""
         self._loading: bool = False
+        self._user_paused: bool = False
 
     # ------------------------------------------------------------ live clock
 
@@ -213,6 +214,9 @@ class MpvClient:
 
             args = [
                 mpv_bin,
+                "--no-config",
+                "--load-scripts=no",
+                "--keep-open=no",
                 "--idle=yes",
                 "--no-video",
                 "--no-terminal",
@@ -424,8 +428,9 @@ class MpvClient:
 
                 elif name == "pause":
                     paused = bool(val)
-                    if not self.idle_active:
+                    if not self.idle_active and not self._loading:
                         new_state = "paused" if paused else "playing"
+                        self._user_paused = paused
                         if new_state != self.state:
                             # Freeze or resume clock anchor cleanly
                             if paused:
@@ -501,11 +506,12 @@ class MpvClient:
                 self._sync_next_pos = True
                 self._awaiting_audio_advance = self._pos_value < 0.05
                 self._stream_error = ""
-                if self.state != "paused":
+                if self._user_paused:
+                    self.state = "paused"
+                    self._pos_mono = 0.0
+                else:
                     self.state = "playing"
                     self._pos_mono = now
-                else:
-                    self._pos_mono = 0.0
                 self._last_emitted_pos = self._pos_value
                 self._last_emitted_mono = now
             self._on_state_change()
@@ -553,10 +559,28 @@ class MpvClient:
 
     # -------------------------------------------------------------- controls
 
+    def prepare_load(self) -> None:
+        """Silence previous audio cleanly while resolving the next track without touching pause."""
+        with self._lock:
+            self._loading = True
+            self._user_paused = False
+            self.core_idle = True
+            self._pos_value = 0.0
+            self._pos_mono = 0.0
+            self._sync_next_pos = True
+            self._awaiting_audio_advance = True
+            self.seeking = False
+            self.paused_for_cache = False
+            self._stream_error = ""
+            self.state = "playing"
+        if self.is_running():
+            self._send_async(["stop"])
+
     def load_url(self, media_url: str, http_headers: dict[str, str] | None = None) -> None:
         self.ensure_started()
         with self._lock:
             self._loading = True
+            self._user_paused = False
             self.core_idle = True
             self._pos_value = 0.0
             self._pos_mono = 0.0
@@ -567,8 +591,6 @@ class MpvClient:
             self._stream_error = ""
             self.state = "playing"
             self.idle_active = False
-        if http_headers and http_headers.get("User-Agent"):
-            self._send_async(["set_property", "user-agent", str(http_headers["User-Agent"])])
         self._send_async(["set_property", "pause", False])
         self._send_async(["loadfile", media_url, "replace"])
         self._on_state_change()
@@ -578,6 +600,7 @@ class MpvClient:
             return
         now = time.monotonic()
         with self._lock:
+            self._user_paused = bool(paused)
             self._pos_value = self.current_position()
             self.state = "paused" if paused else "playing"
             self._pos_mono = 0.0 if paused else now
@@ -589,6 +612,7 @@ class MpvClient:
     def stop(self) -> None:
         with self._lock:
             self._loading = False
+            self._user_paused = False
             self.state = "stopped"
             self._pos_value = 0.0
             self._pos_mono = 0.0

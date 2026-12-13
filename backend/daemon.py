@@ -26,7 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lyrics import LyricsEngine
 from mpv_client import EQ_PRESETS, MpvClient
 from mpris import MprisBridge
-from net import config_dir, install_ipv4_preference
+from net import config_dir, install_ipv4_preference, runtime_dir
+from stream_proxy import StreamProxy
 from ytmusic import YTMusicClient, extract_video_id
 
 PROVIDERS = [
@@ -49,7 +50,9 @@ class MusicDaemon:
         self._bg_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="bg")
 
         self._ytm = YTMusicClient()
+        self._proxy = StreamProxy()
         self._lyrics = LyricsEngine()
+        self._cleanup_stale_sockets()
         self._mpv = MpvClient(
             on_state_change=self._emit_state,
             on_eof=self._on_track_eof,
@@ -110,6 +113,21 @@ class MusicDaemon:
     def _mpris_set_speed(self, speed: float) -> None:
         self._mpv.set_speed(speed)
         self._save_state_async()
+
+    def _cleanup_stale_sockets(self) -> None:
+        try:
+            for sock in runtime_dir().glob("mpv-*.sock"):
+                stem = sock.stem
+                pid_str = stem.removeprefix("mpv-")
+                if pid_str.isdigit():
+                    pid = int(pid_str)
+                    if pid != os.getpid() and not Path(f"/proc/{pid}").exists():
+                        try:
+                            sock.unlink()
+                        except OSError:
+                            pass
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ persistence
 
@@ -335,10 +353,10 @@ class MusicDaemon:
             self._mpv.position = 0.0
             self._mpv.duration = float(track.get("duration_secs") or 0)
 
-        # If resolving an uncached track while an old track is playing, pause old audio
-        # immediately so switching feels responsive and old track cannot fire a stale EOF.
-        if not cached_ready and self._mpv.is_running() and self._mpv.state == "playing":
-            self._mpv.set_pause(True)
+        # Silence any previous track cleanly when resolving an uncached track
+        # (never uses pause=True so no stale pause event can block the new track).
+        if not cached_ready and self._mpv.is_running():
+            self._mpv.prepare_load()
 
         self._emit_state()
         self._save_state_async()
@@ -367,7 +385,8 @@ class MusicDaemon:
                     if self._current_track is not None:
                         self._current_track["duration_secs"] = int(resolved_dur)
             try:
-                self._mpv.load_url(media_url, http_headers=http_headers)
+                play_url = self._proxy.wrap(media_url, http_headers)
+                self._mpv.load_url(play_url)
             except Exception as exc:
                 with self._state_lock:
                     if gen != self._load_gen:
@@ -910,6 +929,7 @@ class MusicDaemon:
     def shutdown(self) -> None:
         self._mpris.stop()
         self._mpv.stop_process()
+        self._proxy.shutdown()
         self._ytm.shutdown()
         self._lyrics.shutdown()
         self._fast_pool.shutdown(wait=False, cancel_futures=True)
