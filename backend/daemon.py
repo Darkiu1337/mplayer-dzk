@@ -260,19 +260,26 @@ class MusicDaemon:
 
     def _prefetch_neighbors(self) -> None:
         with self._state_lock:
-            targets: list[str] = []
+            targets: list[dict[str, Any]] = []
             if self._play_next:
-                targets.append(str(self._play_next[0].get("path") or ""))
+                targets.append(dict(self._play_next[0]))
             if self._queue and self._index >= 0:
                 nxt = self._index + 1
                 if nxt < len(self._queue):
-                    targets.append(str(self._queue[nxt].get("path") or ""))
+                    targets.append(dict(self._queue[nxt]))
                 prv = self._index - 1
                 if prv >= 0:
-                    targets.append(str(self._queue[prv].get("path") or ""))
-        for p in targets[:2]:
+                    targets.append(dict(self._queue[prv]))
+        for t in targets[:2]:
+            p = str(t.get("path") or "")
             if p:
                 self._ytm.prefetch_url(p)
+                self._lyrics.prefetch(
+                    artist=str(t.get("artist") or ""),
+                    title=str(t.get("title") or ""),
+                    track_path=p,
+                    duration=float(t.get("duration_secs") or 0),
+                )
 
     def _play_track_obj(self, track: dict[str, Any]) -> None:
         with self._state_lock:

@@ -12,14 +12,19 @@ Lookup order:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import os
 import re
 import threading
 import unicodedata
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
-from net import APP_USER_AGENT, http_json
+from net import APP_USER_AGENT, cache_dir, http_json
 
 LYRICSPLUS_BASE = "https://lyricsplus.binimum.org"
 LRCLIB_BASE = "https://lrclib.net"
@@ -498,10 +503,66 @@ def _fetch_netease(query: str) -> list[dict[str, Any]]:
 
 
 class LyricsEngine:
-    def __init__(self, max_cache: int = 64) -> None:
+    def __init__(self, max_cache: int = 64, max_disk_cache: int = 200) -> None:
         self._lock = threading.Lock()
         self._cache: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
         self._max_cache = max_cache
+        self._max_disk_cache = max_disk_cache
+        self._disk_dir = cache_dir() / "lyrics"
+        self._disk_dir.mkdir(parents=True, exist_ok=True)
+        self._pool = ThreadPoolExecutor(max_workers=6)
+
+    def _disk_path(self, cache_key: str) -> Path:
+        h = hashlib.sha1(cache_key.encode("utf-8")).hexdigest()[:20]
+        return self._disk_dir / f"{h}.json"
+
+    def _read_disk_cache(self, cache_key: str) -> list[dict[str, Any]] | None:
+        p = self._disk_path(cache_key)
+        if not p.exists():
+            return None
+        try:
+            data = json.loads(p.read_text("utf-8"))
+            if isinstance(data, list) and data:
+                os.utime(p, None)
+                return data
+        except Exception:
+            pass
+        return None
+
+    def _write_disk_cache(self, cache_key: str, lines: list[dict[str, Any]]) -> None:
+        if not lines:
+            return
+        try:
+            p = self._disk_path(cache_key)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(lines, separators=(",", ":")), encoding="utf-8")
+            tmp.replace(p)
+            files = [f for f in self._disk_dir.iterdir() if f.is_file() and f.suffix == ".json"]
+            if len(files) > self._max_disk_cache:
+                files.sort(key=lambda f: f.stat().st_mtime)
+                for victim in files[: len(files) - self._max_disk_cache]:
+                    try:
+                        victim.unlink()
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+
+    def prefetch(self, artist: str, title: str, track_path: str = "", duration: float = 0.0) -> None:
+        cache_key = track_path or f"{artist}|{title}|{int(duration)}"
+        with self._lock:
+            if cache_key in self._cache:
+                return
+        if self._disk_path(cache_key).exists():
+            return
+
+        def _worker() -> None:
+            try:
+                self.lookup(artist, title, track_path, duration, force=False)
+            except Exception:
+                pass
+
+        self._pool.submit(_worker)
 
     def lookup(
         self,
@@ -517,6 +578,12 @@ class LyricsEngine:
                 if cache_key in self._cache:
                     self._cache.move_to_end(cache_key)
                     return self._cache[cache_key]
+            disk_hit = self._read_disk_cache(cache_key)
+            if disk_hit is not None:
+                with self._lock:
+                    self._cache[cache_key] = disk_hit
+                    self._cache.move_to_end(cache_key)
+                return disk_hit
 
         lines = self._fetch(artist, title, track_path, duration)
         with self._lock:
@@ -524,6 +591,8 @@ class LyricsEngine:
             self._cache.move_to_end(cache_key)
             while len(self._cache) > self._max_cache:
                 self._cache.popitem(last=False)
+        if lines:
+            self._write_disk_cache(cache_key, lines)
         return lines
 
     def _fetch(self, artist: str, title: str, track_path: str, duration: float) -> list[dict[str, Any]]:
@@ -543,11 +612,18 @@ class LyricsEngine:
         query = f"{clean_artist} {clean_title}".strip() or f"{raw_artist} {raw_title}".strip()
         want_tags = extract_version_tags(raw_title)
         tempo_altered = bool(want_tags & {"slowed", "sped up", "nightcore"})
+        vid = extract_youtube_video_id(track_path)
+
+        # Fire LyricsPlus, LRCLIB, and SponsorBlock in parallel so uncached
+        # tracks resolve in max(t) instead of sum(t).
+        lp_fut = self._pool.submit(_fetch_lyricsplus, raw_title, clean_artist, clean_title, duration)
+        lrc_fut = self._pool.submit(_search_lrclib, query)
+        sb_fut = self._pool.submit(_fetch_sponsorblock_offtopic, vid) if vid else None
 
         plain_fallback: list[dict[str, Any]] = []
 
         # 1. LyricsPlus (Apple Music / Musixmatch word-synced)
-        lp_lines, master_dur = _fetch_lyricsplus(raw_title, clean_artist, clean_title, duration)
+        lp_lines, master_dur = lp_fut.result()
         if lp_lines and master_dur < 0:
             plain_fallback = lp_lines
             lp_lines = []
@@ -557,7 +633,7 @@ class LyricsEngine:
                 lp_lines = []
             elif dur_diff >= 4.0:
                 intro_applied = False
-                lrc_results = _search_lrclib(query)
+                lrc_results = lrc_fut.result()
                 exact = [
                     r for r in lrc_results
                     if float(r.get("duration") or 0) > 0 and abs(float(r["duration"]) - duration) <= 4.0
@@ -572,9 +648,8 @@ class LyricsEngine:
                             lp_lines = shift_lines(lp_lines, offset)
                             intro_applied = True
 
-                vid = extract_youtube_video_id(track_path)
-                if vid and duration > master_dur + 3.0:
-                    segs = _fetch_sponsorblock_offtopic(vid)
+                if sb_fut is not None and duration > master_dur + 3.0:
+                    segs = sb_fut.result()
                     mid_breaks: list[tuple[float, float]] = []
                     for s, e in segs:
                         seg_dur = e - s
@@ -590,8 +665,8 @@ class LyricsEngine:
             if lp_lines:
                 return lp_lines
 
-        # 2. LRCLIB fallback (prefer synced over any plain fallback)
-        lrc_results = _search_lrclib(query)
+        # 2. LRCLIB fallback (already fetched in parallel!)
+        lrc_results = lrc_fut.result()
         if lrc_results:
             picked = _select_best_lrclib(lrc_results, raw_title, clean_artist, clean_title, duration)
             if picked:

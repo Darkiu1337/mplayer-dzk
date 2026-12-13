@@ -119,6 +119,7 @@ class MpvClient:
         self._stream_error: str = ""
         self._expecting_eof_ignore: bool = False
         self._loading: bool = False
+        self._sync_next_pos: bool = False
 
     def is_running(self) -> bool:
         with self._lock:
@@ -315,8 +316,10 @@ class MpvClient:
                 if name == "time-pos":
                     if val is not None:
                         new_pos = max(0.0, float(val))
-                        # Re-anchor smoothly if position jumped (e.g. seek landed)
-                        if abs(new_pos - self.position) > 1.2:
+                        # Re-anchor immediately on the first frame after load/seek,
+                        # or whenever position jumps unexpectedly.
+                        if self._sync_next_pos or abs(new_pos - self.position) > 1.2:
+                            self._sync_next_pos = False
                             notify = True
                         self.position = new_pos
                 elif name == "duration":
@@ -367,13 +370,13 @@ class MpvClient:
 
         elif event == "playback-restart":
             # Exact moment audio begins/resumes after load or seek!
-            pos_resp = self._command(["get_property", "time-pos"], timeout=0.6)
+            # Never call self._command() here — _reader_loop is the only reader thread.
             with self._lock:
-                if pos_resp.get("error") == "success" and pos_resp.get("data") is not None:
-                    self.position = max(0.0, float(pos_resp["data"]))
                 self._loading = False
                 self.seeking = False
                 self.paused_for_cache = False
+                self.core_idle = False
+                self._sync_next_pos = True
                 self._stream_error = ""
                 if self.state != "paused":
                     self.state = "playing"
