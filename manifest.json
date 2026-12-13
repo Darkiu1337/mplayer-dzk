@@ -1,0 +1,174 @@
+{
+  "schemaVersion": 1,
+  "id": "dzk.cliamp",
+  "name": "cliamp",
+  "version": "1.0.0",
+  "author": "dzk",
+  "license": "MIT",
+  "description": "Now playing, transport, queue, YouTube Music search and lyrics for the cliamp player",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "cliamp",
+    "description": "Control cliamp from the bar and browse your music without a terminal.",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "left",
+    "defaults": {
+      "labelMode": "titleArtist",
+      "maxLabelWidth": 200,
+      "showBarControls": true,
+      "autoHideControls": true,
+      "showBarLyrics": true,
+      "maxBarLyricWidth": 380,
+      "lyricsOffsetMs": 100,
+      "showProgress": true,
+      "showEqualizer": true,
+      "hideWhenIdle": false,
+      "primaryClick": "playPause",
+      "scrollAction": "volume",
+      "volumeStepDb": 1,
+      "defaultProvider": "ytmusic",
+      "panelWidth": 480,
+      "showAlbumArt": true
+    },
+    "schema": [
+      {
+        "key": "labelMode",
+        "type": "enum",
+        "label": "Label",
+        "description": "What the bar shows beside the state icon.",
+        "options": ["titleArtist", "title", "artistTitle", "icon"],
+        "defaultValue": "titleArtist"
+      },
+      {
+        "key": "maxLabelWidth",
+        "type": "integer",
+        "label": "Max label width (px)",
+        "description": "Width of the now-playing label before it scrolls.",
+        "min": 80,
+        "max": 600,
+        "step": 10,
+        "defaultValue": 200
+      },
+      {
+        "key": "showBarControls",
+        "type": "boolean",
+        "label": "Bar transport buttons",
+        "description": "Show previous and next track buttons next to play/pause in the bar.",
+        "defaultValue": true
+      },
+      {
+        "key": "autoHideControls",
+        "type": "boolean",
+        "label": "Auto-hide bar buttons",
+        "description": "Reveal transport buttons only when hovering the left edge beside the workspaces.",
+        "defaultValue": true
+      },
+      {
+        "key": "showBarLyrics",
+        "type": "boolean",
+        "label": "Live lyrics in bar",
+        "description": "Show the current synced lyric line after the equalizer while playing.",
+        "defaultValue": true
+      },
+      {
+        "key": "maxBarLyricWidth",
+        "type": "integer",
+        "label": "Max bar lyric width (px)",
+        "description": "Maximum width of the live lyric line in the bar.",
+        "min": 120,
+        "max": 640,
+        "step": 20,
+        "defaultValue": 380
+      },
+      {
+        "key": "lyricsOffsetMs",
+        "type": "integer",
+        "label": "Lyrics sync lead (ms)",
+        "description": "Positive values move synced lyrics earlier; negative values delay them.",
+        "min": -3000,
+        "max": 3000,
+        "step": 50,
+        "defaultValue": 100
+      },
+      {
+        "key": "showProgress",
+        "type": "boolean",
+        "label": "Progress line",
+        "description": "Draw a thin progress line along the bottom of the widget.",
+        "defaultValue": true
+      },
+      {
+        "key": "showEqualizer",
+        "type": "boolean",
+        "label": "Animated bars",
+        "description": "Show a small animated equalizer while music plays.",
+        "defaultValue": true
+      },
+      {
+        "key": "hideWhenIdle",
+        "type": "boolean",
+        "label": "Hide when idle",
+        "description": "Remove the widget from the bar while cliamp is not running.",
+        "defaultValue": false
+      },
+      {
+        "key": "primaryClick",
+        "type": "enum",
+        "label": "Primary click",
+        "description": "What a left click does.",
+        "options": ["playPause", "panel"],
+        "defaultValue": "playPause"
+      },
+      {
+        "key": "scrollAction",
+        "type": "enum",
+        "label": "Scroll wheel",
+        "description": "What the scroll wheel does over the widget.",
+        "options": ["volume", "seek", "track"],
+        "defaultValue": "volume"
+      },
+      {
+        "key": "volumeStepDb",
+        "type": "integer",
+        "label": "Volume step (dB)",
+        "description": "How much one scroll notch changes the volume.",
+        "min": 1,
+        "max": 6,
+        "step": 1,
+        "defaultValue": 1
+      },
+      {
+        "key": "defaultProvider",
+        "type": "string",
+        "label": "Search provider",
+        "description": "Provider key used first in search, for example ytmusic.",
+        "defaultValue": "ytmusic"
+      },
+      {
+        "key": "panelWidth",
+        "type": "integer",
+        "label": "Panel width (px)",
+        "description": "Preferred width of the player panel.",
+        "min": 360,
+        "max": 720,
+        "step": 20,
+        "defaultValue": 480
+      },
+      {
+        "key": "showAlbumArt",
+        "type": "boolean",
+        "label": "Album art",
+        "description": "Show cover art in the panel when the track provides it.",
+        "defaultValue": true
+      }
+    ]
+  }
+}

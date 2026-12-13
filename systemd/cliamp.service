@@ -1,0 +1,16 @@
+[Unit]
+Description=cliamp headless music player
+Documentation=https://github.com/bjarneo/cliamp
+After=pipewire.service pipewire-pulse.service wireplumber.service
+Wants=pipewire.service pipewire-pulse.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/cliamp --daemon
+Restart=on-failure
+RestartSec=2
+# Keep the player alive when the shell or a terminal closes.
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
