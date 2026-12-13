@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "author": "dzk",
   "license": "MIT",
-  "description": "Now playing, transport, queue, YouTube Music search and lyrics for the cliamp player",
+  "description": "Standalone Omarchy bar & panel music player for YouTube Music with live word-synced lyrics (powered by mpv + yt-dlp)",
   "kinds": [
     "service",
     "bar-widget"

@@ -1,16 +1,12 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import Quickshell.Services.Mpris
 import qs.Commons as Commons
 import "Model.js" as Model
 
-// Single source of truth for the cliamp plugin.
-//
-// The service keeps one event subscription to the running cliamp, sends
-// fire-and-forget operations through the CLI, and runs the slower request /
-// response calls (search, browse, queue, lyrics) in dedicated processes so a
-// slow provider never blocks the transport.
+// Standalone music service backed by the bundled Python + lazy-mpv daemon.
+// Communicates over a single persistent stdio JSON-RPC pipe (zero subprocess
+// spawning on clicks/scrolls, zero external cliamp or systemd dependency).
 Item {
   id: root
 
@@ -23,29 +19,20 @@ Item {
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
+  readonly property string pluginDir: {
+    var raw = Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "")
+    return raw.endsWith("/") ? raw.slice(0, -1) : raw
+  }
+  readonly property string daemonPath: pluginDir + "/backend/daemon.py"
+  readonly property string setupScriptPath: pluginDir + "/setup.sh"
+
   // ---------------------------------------------------------------- presence
 
   property bool installed: true
   property bool connected: false
+  property var missingDeps: []
+  property bool oauthReady: false
   property string lastError: ""
-
-  readonly property var cliampPlayers: {
-    var found = []
-    if (!Mpris.players) return found
-    var list = Mpris.players.values || []
-    for (var i = 0; i < list.length; i++) {
-      var player = list[i]
-      if (!player) continue
-      var identity = String(player.identity || "").toLowerCase()
-      var desktop = String(player.desktopEntry || "").toLowerCase()
-      if (identity === "cliamp" || desktop === "cliamp") found.push(player)
-    }
-    return found
-  }
-
-  readonly property bool mprisPresent: cliampPlayers.length > 0
-
-  onMprisPresentChanged: if (mprisPresent) ensureConnected()
 
   // ---------------------------------------------------------------- snapshot
 
@@ -68,7 +55,7 @@ Item {
   property string repeat: "Off"
   property bool mono: false
   property real speed: 1
-  property string eqPreset: ""
+  property string eqPreset: "Flat"
   property var eqBands: []
   property string device: ""
   property string playlistName: ""
@@ -90,8 +77,6 @@ Item {
   readonly property string artUrl: Model.artUrl(track)
   readonly property string providerKey: Model.guessProvider(track)
 
-  // Position events are deliberately absent from the IPC stream. The clock
-  // below interpolates between snapshots and every snapshot re-anchors it.
   property real _posBase: 0
   property double _posAt: 0
   property bool scrubbing: false
@@ -120,9 +105,8 @@ Item {
   property bool searching: false
   property string searchQuery: ""
   property string searchError: ""
-  property string _searchPending: ""
-  property bool _searchAppend: false
   property bool lastSearchAppended: false
+  property int _searchToken: 0
 
   // ------------------------------------------------------------------- browse
 
@@ -132,10 +116,7 @@ Item {
   property var browseContext: null
   property bool browseLoading: false
   property string browseError: ""
-  property string _browseRequest: ""
   property int _browseToken: 0
-  property int _browseRunningToken: 0
-  property var _browsePending: null
 
   // ------------------------------------------------------------------- lyrics
 
@@ -148,9 +129,7 @@ Item {
   property bool barLyricsEnabled: true
   property int baseLyricsOffsetMs: 100
   property real trackLyricsNudgeSec: 0
-  property bool _lyricsPending: false
   property int _lyricsToken: 0
-  property int _lyricsRunningToken: 0
   property string _lyricsTrackPath: ""
   property var _lyricsCache: ({})
   property var _lyricsCacheOrder: []
@@ -172,8 +151,6 @@ Item {
     if (!playing || !lyricsSynced || activeLyricIndex < 0 || activeLyricIndex >= lyrics.length) return ""
     var line = lyrics[activeLyricIndex]
     if (!line || !line.text) return ""
-    // Hide the bar lyric cleanly during long instrumental breaks when we have
-    // an exact Apple Music / word-synced line end timestamp.
     var end = Number(line.end || 0)
     if (end > 0) {
       var pos = position + effectiveLyricsOffsetSec
@@ -202,7 +179,6 @@ Item {
   property var sinkMap: ({})
   property bool devicesLoading: false
   property bool _cycleDeviceAfterLoad: false
-  property bool _reconnecting: false
   property real _preMuteVolumeDb: 0
   property var eqPresets: [
     "Flat", "Rock", "Pop", "Jazz", "Classical", "Bass Boost",
@@ -215,17 +191,29 @@ Item {
   property int sleepMinutes: 0
   property int sleepRemaining: 0
 
-  // ---------------------------------------------------------------- utilities
+  // ------------------------------------------------------------ stdio JSON-RPC
 
-  function resultOf(text) {
-    var parsed = null
-    try { parsed = JSON.parse(String(text || "")) } catch (e) { return null }
-    if (!parsed || !parsed.ok || !parsed.job || parsed.job.state !== "succeeded") return null
-    return parsed.job.result || {}
+  property int _rpcSeq: 0
+  property var _rpcPending: ({})
+
+  function sendRpc(operation, params, callback) {
+    if (!backendProc.running) {
+      if (callback) callback(false, null, strings.t("error.offline"))
+      return
+    }
+    _rpcSeq += 1
+    var id = _rpcSeq
+    if (callback) {
+      _rpcPending[id] = callback
+    }
+    var payload = { id: id, op: operation, params: params || {} }
+    backendProc.write(JSON.stringify(payload) + "\n")
   }
 
-  function errorOf(text, stderr) {
-    return Model.jobError(text, stderr, strings.t("error.generic"))
+  function fire(operation, params) {
+    if (!backendProc.running) return
+    var payload = { op: operation, params: params || {} }
+    backendProc.write(JSON.stringify(payload) + "\n")
   }
 
   function flash(text) {
@@ -239,54 +227,59 @@ Item {
     badgeTimer.restart()
   }
 
-  function callArgs(operation, params) {
-    var args = ["cliamp", "remote", "call", operation]
-    if (params !== undefined && params !== null) {
-      args.push("--params")
-      args.push(JSON.stringify(params))
-    }
-    args.push("--wait")
-    return args
-  }
-
-  function fire(operation, params) {
-    var args = ["cliamp", "remote", "call", operation]
-    if (params !== undefined && params !== null) {
-      args.push("--params")
-      args.push(JSON.stringify(params))
-    }
-    Quickshell.execDetached(args)
-  }
-
   function ensureConnected() {
-    if (!installed) return
-    if (eventProcess.running) return
-    eventProcess.running = true
+    if (backendProc.running) return
+    backendProc.running = true
   }
 
   function reconnect() {
     connected = false
-    if (eventProcess.running) {
-      _reconnecting = true
-      eventProcess.running = false
+    if (backendProc.running) {
+      backendProc.running = false
+      backendRetry.restart()
     } else {
       ensureConnected()
     }
   }
 
-  function handleEvent(line) {
+  function checkDependencies() {
+    sendRpc("deps.check", {}, function(ok, result) {
+      if (!ok || !result) return
+      var missing = result.missing || []
+      root.missingDeps = missing
+      root.installed = missing.length === 0
+      root.oauthReady = !!result.oauth_ready
+      if (!root.installed) {
+        root.lastError = strings.t("offline.missingDeps").arg(missing.join(", "))
+      }
+    })
+  }
+
+  function handleBackendLine(line) {
     if (!line) return
-    var event = null
-    try { event = JSON.parse(line) } catch (e) { return }
-    if (!event) return
-    if (event.event === "system.overflow") {
-      reconnect()
-      return
-    }
-    if (event.event === "runtime.state" && event.data) {
+    var msg = null
+    try { msg = JSON.parse(line) } catch (e) { return }
+    if (!msg) return
+
+    if (msg.event === "runtime.state" && msg.data) {
+      var wasConnected = connected
       connected = true
       lastError = ""
-      applySnapshot(event.data)
+      applySnapshot(msg.data)
+      if (!wasConnected) {
+        checkDependencies()
+        requestProviders()
+        requestDevices()
+      }
+      return
+    }
+
+    if (msg.id !== undefined && msg.id !== null) {
+      var cb = _rpcPending[msg.id]
+      if (cb) {
+        delete _rpcPending[msg.id]
+        cb(!!msg.ok, msg.result || null, String(msg.error || ""))
+      }
     }
   }
 
@@ -303,6 +296,7 @@ Item {
     logicalTrack = data.logical_track || data.track || null
     duration = Number(data.duration || (data.track && (data.track.duration_secs || data.track.duration)) || 0)
     seekable = !!data.seekable
+    oauthReady = data.oauth_ready !== undefined ? !!data.oauth_ready : oauthReady
     var newPath = track ? String(track.path || "") : ""
     var trackChanged = newPath !== oldPath
 
@@ -327,11 +321,11 @@ Item {
         _posAt = Date.now()
         position = 0
       } else if (oldState !== playbackState || wasBuffering !== buffering) {
-        // Re-anchor interpolation when transitioning play/pause or buffering without an explicit position.
         _posBase = position
         _posAt = Date.now()
       }
     }
+
     index = data.index !== undefined ? Number(data.index) : (data.track ? 0 : -1)
     total = Number(data.total || 0)
     if (!_volumeDirty) volumeDb = data.volume !== undefined ? Number(data.volume) : 0
@@ -339,7 +333,7 @@ Item {
     repeat = String(data.repeat || "Off")
     mono = !!data.mono
     speed = Number(data.speed || 1)
-    eqPreset = String(data.eq_preset || "")
+    eqPreset = String(data.eq_preset || "Flat")
     eqBands = data.eq_bands || []
     if (data.device) device = String(data.device)
     playlistName = String(data.playlist || "")
@@ -353,28 +347,25 @@ Item {
 
     if (trackChanged) {
       _lyricsToken += 1
-      _lyricsPending = false
       _lyricsTrackPath = ""
       lyrics = []
       lyricsSynced = false
       lyricsWordSynced = false
       lyricsError = ""
       lyricsLoading = false
-      if (lyricsProc.running) lyricsProc.running = false
       if (newPath !== "" && !live && (lyricsVisible || barLyricsEnabled)) {
         requestLyrics()
       }
     }
   }
 
-  // ----------------------------------------------------------- event process
-
   Process {
-    id: eventProcess
+    id: backendProc
     running: false
-    command: ["cliamp", "remote", "events", "runtime.state"]
+    stdinEnabled: true
+    command: ["python3", root.daemonPath]
     stdout: SplitParser {
-      onRead: function(line) { root.handleEvent(line) }
+      onRead: function(line) { root.handleBackendLine(line) }
     }
     stderr: SplitParser {
       onRead: function(line) {
@@ -387,55 +378,31 @@ Item {
       root.buffering = false
       root._seekPending = false
       seekPendingTimeout.stop()
-      if (root._reconnecting) {
-        root._reconnecting = false
-        eventRetry.restart()
-      } else if (root.mprisPresent) {
-        eventRetry.restart()
+      // Fail any pending RPC callbacks cleanly
+      var pending = root._rpcPending
+      root._rpcPending = {}
+      for (var key in pending) {
+        if (pending[key]) pending[key](false, null, strings.t("error.offline"))
       }
+      backendRetry.restart()
     }
   }
 
   Timer {
-    id: eventRetry
+    id: backendRetry
     interval: 2000
     repeat: false
     onTriggered: root.ensureConnected()
   }
 
-  // One-shot probe at startup: seeds the exact volume (0 dB is omitted from
-  // snapshots) and decides whether cliamp is installed at all.
-  Process {
-    id: installProbe
-    running: false
-    command: ["sh", "-c", "command -v cliamp >/dev/null 2>&1"]
-    onExited: function(code) {
-      root.installed = code === 0
-      if (root.installed) probe.running = true
-      else root.lastError = strings.t("error.notInstalled")
-    }
-  }
-
-  Process {
-    id: probe
-    running: false
-    command: ["cliamp", "status", "--json"]
-    stdout: StdioCollector { id: probeOut }
-    stderr: StdioCollector { id: probeErr }
-    onExited: function(code) {
-      if (code === 0) {
-        var parsed = null
-        try { parsed = JSON.parse(probeOut.text) } catch (e) {}
-        if (parsed && parsed.volume !== undefined) root.volumeDb = Number(parsed.volume)
-        root.ensureConnected()
-      }
-    }
-  }
-
   Component.onCompleted: {
     searchProvider = defaultProvider
-    installProbe.running = true
     lyricsOffsetLoadProc.running = true
+    ensureConnected()
+  }
+
+  Component.onDestruction: {
+    if (backendProc.running) backendProc.running = false
   }
 
   onDefaultProviderChanged: {
@@ -502,8 +469,6 @@ Item {
     position = Math.max(0, Number(seconds) || 0)
   }
 
-  // Scroll arrives much faster than one process per notch is worth paying
-  // for. The value moves at once and one absolute volume write follows.
   property real _volumeTarget: 0
   property bool _volumeDirty: false
 
@@ -543,7 +508,7 @@ Item {
 
   Timer {
     id: volumeDebounce
-    interval: 90
+    interval: 40
     repeat: false
     onTriggered: root.flushVolume()
   }
@@ -578,8 +543,10 @@ Item {
 
   function saveCurrent() {
     if (!track) return
-    fire("save")
     flash(strings.t("toast.saving"))
+    sendRpc("save", {}, function(ok, result, err) {
+      if (!ok && err) flash(err)
+    })
   }
 
   function loadUrl(url) {
@@ -591,16 +558,11 @@ Item {
 
   function startDaemon() {
     flash(strings.t("toast.starting"))
-    Quickshell.execDetached(["systemctl", "--user", "start", "cliamp.service"])
-    eventRetry.restart()
+    ensureConnected()
   }
 
-  function stopDaemon() {
-    Quickshell.execDetached(["systemctl", "--user", "stop", "cliamp.service"])
-  }
-
-  function openTui() {
-    Quickshell.execDetached(["omarchy-launch-terminal", "cliamp"])
+  function runSetup() {
+    Quickshell.execDetached(["omarchy-launch-terminal", "bash", setupScriptPath])
   }
 
   function setSleep(minutes) {
@@ -634,17 +596,29 @@ Item {
   // ------------------------------------------------------------------- queue
 
   function requestQueue() {
-    if (!connected || queueProc.running) return
+    if (!connected) return
     queueLoading = true
-    queueProc.command = callArgs("queue.list", { offset: 0, limit: 500 })
-    queueProc.running = true
+    sendRpc("queue.list", { offset: 0, limit: 500 }, function(ok, result, err) {
+      root.queueLoading = false
+      if (ok && result && result.tracks) {
+        root.queue = result.tracks
+        root.queueTotal = Number(result.total || result.tracks.length)
+      } else if (!ok && err) {
+        root.lastError = err
+      }
+    })
   }
 
   function requestPlayNext() {
-    if (!connected || playNextProc.running) return
+    if (!connected) return
     playNextLoading = true
-    playNextProc.command = callArgs("playnext.list", { offset: 0, limit: 100 })
-    playNextProc.running = true
+    sendRpc("playnext.list", { offset: 0, limit: 100 }, function(ok, result) {
+      root.playNextLoading = false
+      if (ok && result && result.tracks) {
+        root.playNext = result.tracks
+        root.playNextLoaded = result.tracks.length
+      }
+    })
   }
 
   function setQueueVisible(value) {
@@ -737,41 +711,9 @@ Item {
     })
   }
 
-  Process {
-    id: queueProc
-    running: false
-    stdout: StdioCollector { id: queueOut }
-    stderr: StdioCollector { id: queueErr }
-    onExited: function(code) {
-      root.queueLoading = false
-      var result = root.resultOf(queueOut.text)
-      if (result && result.tracks) {
-        root.queue = result.tracks
-        root.queueTotal = Number(result.total || result.tracks.length)
-      } else if (code !== 0) {
-        root.lastError = root.errorOf(queueOut.text, queueErr.text)
-      }
-    }
-  }
-
-  Process {
-    id: playNextProc
-    running: false
-    stdout: StdioCollector { id: playNextOut }
-    stderr: StdioCollector { id: playNextErr }
-    onExited: function(code) {
-      root.playNextLoading = false
-      var result = root.resultOf(playNextOut.text)
-      if (result && result.tracks) {
-        root.playNext = result.tracks
-        root.playNextLoaded = result.tracks.length
-      }
-    }
-  }
-
   Timer {
     id: queueRefresh
-    interval: 350
+    interval: 120
     repeat: false
     onTriggered: {
       root.requestQueue()
@@ -782,9 +724,19 @@ Item {
   // --------------------------------------------------------------- providers
 
   function requestProviders() {
-    if (providersProc.running) return
-    providersProc.command = callArgs("provider.list")
-    providersProc.running = true
+    sendRpc("provider.list", {}, function(ok, result) {
+      if (!ok || !result || !result.providers) return
+      root.providers = result.providers
+      root.providersLoaded = true
+      var found = false
+      for (var i = 0; i < result.providers.length; i++) {
+        if (result.providers[i].key === root.searchProvider) found = true
+      }
+      if (!found && result.providers.length > 0) {
+        root.searchProvider = result.providers[0].key
+      }
+      if (root.browseStack.length === 0) root.browseRoot()
+    })
   }
 
   function selectSearchProvider(key) {
@@ -810,37 +762,6 @@ Item {
     return null
   }
 
-  Process {
-    id: providersProc
-    running: false
-    stdout: StdioCollector { id: providersOut }
-    stderr: StdioCollector { id: providersErr }
-    onExited: function(code) {
-      var result = root.resultOf(providersOut.text)
-      if (result && result.providers) {
-        root.providers = result.providers
-        root.providersLoaded = true
-        var found = false
-        for (var i = 0; i < result.providers.length; i++) {
-          if (result.providers[i].key === root.searchProvider) found = true
-        }
-        if (!found) {
-          var fallback = root.defaultProvider
-          for (var j = 0; j < result.providers.length; j++) {
-            if (result.providers[j].key === root.defaultProvider) fallback = result.providers[j].key
-          }
-          if (!root.providerFor(fallback) || !root.providerFor(fallback).searchable) {
-            for (var k = 0; k < result.providers.length; k++) {
-              if (result.providers[k].searchable) { fallback = result.providers[k].key; break }
-            }
-          }
-          root.searchProvider = fallback
-        }
-        if (root.browseStack.length === 0) root.browseRoot()
-      }
-    }
-  }
-
   // ------------------------------------------------------------------ search
 
   function search(query) {
@@ -862,117 +783,62 @@ Item {
       searchError = strings.t("error.offline")
       return
     }
-    if (searchProc.running) {
-      _searchPending = value
-      searchProc.running = false
-      searchRestart.restart()
-      return
-    }
-    startSearch(value)
-  }
-
-  function startSearch(query) {
-    var value = String(query || "").trim()
-    if (!value) return
-    _searchAppend = false
+    _searchToken += 1
+    var token = _searchToken
     lastSearchAppended = false
     searching = true
-    searchError = ""
     searchResults = []
     searchTotal = 0
-    searchProc.command = callArgs("provider.search", {
-      provider: searchProvider,
-      query: value,
-      limit: 40
+    sendRpc("provider.search", { provider: searchProvider, query: value, limit: 30 }, function(ok, result, err) {
+      if (token !== root._searchToken) return
+      root.searching = false
+      if (ok && result && result.tracks) {
+        root.lastSearchAppended = false
+        root.searchResults = result.tracks
+        root.searchTotal = Number(result.total || result.tracks.length)
+        root.searchError = ""
+      } else {
+        root.searchError = err || strings.t("error.generic")
+      }
     })
-    searchProc.running = true
-    searchTimeout.restart()
   }
 
   function searchMore() {
     if (!connected || searching || !searchQuery) return
-    _searchAppend = true
+    _searchToken += 1
+    var token = _searchToken
     searching = true
-    searchProc.command = callArgs("provider.search", {
+    sendRpc("provider.search", {
       provider: searchProvider,
       query: searchQuery,
       offset: searchResults.length,
-      limit: 40
-    })
-    searchProc.running = true
-    searchTimeout.restart()
-  }
-
-  Process {
-    id: searchProc
-    running: false
-    stdout: StdioCollector { id: searchOut }
-    stderr: StdioCollector { id: searchErr }
-    onExited: function(code) {
+      limit: 30
+    }, function(ok, result, err) {
+      if (token !== root._searchToken) return
       root.searching = false
-      searchTimeout.stop()
-      var result = root.resultOf(searchOut.text)
-      if (result && result.tracks) {
-        root.lastSearchAppended = root._searchAppend
-        root.searchResults = root._searchAppend
-          ? root.searchResults.concat(result.tracks)
-          : result.tracks
+      if (ok && result && result.tracks) {
+        root.lastSearchAppended = true
+        root.searchResults = root.searchResults.concat(result.tracks)
         root.searchTotal = Number(result.total || root.searchResults.length)
-        root.searchError = ""
-      } else if (code !== 0) {
-        var message = root.errorOf(searchOut.text, searchErr.text)
-        if (message.indexOf("context deadline") >= 0) message = strings.t("search.timeout")
-        root.searchError = message
+      } else if (err) {
+        root.searchError = err
       }
-      root._searchAppend = false
-    }
-  }
-
-  Timer {
-    id: searchRestart
-    interval: 60
-    repeat: false
-    onTriggered: if (root._searchPending) {
-      var value = root._searchPending
-      root._searchPending = ""
-      root.startSearch(value)
-    }
-  }
-
-  Timer {
-    id: searchTimeout
-    interval: 45000
-    repeat: false
-    onTriggered: {
-      if (!root.searching) return
-      searchProc.running = false
-      root.searching = false
-      root.searchError = strings.t("search.timeout")
-    }
+    })
   }
 
   // ------------------------------------------------------------------ browse
 
   function browseRoot() {
     _browseToken += 1
-    _browsePending = null
-    if (browseProc.running) browseProc.running = false
     browseStack = []
     browseContext = null
     browseTitle = Model.providerLabel(searchProvider)
     browseError = ""
     browseLoading = false
-    var p = providerFor(searchProvider)
     var items = [
-      { kind: "category", action: "playlists", title: strings.t("browse.playlists"), subtitle: strings.t("browse.playlistsHint") }
+      { kind: "category", action: "playlists", title: strings.t("browse.playlists"), subtitle: strings.t("browse.playlistsHint") },
+      { kind: "category", action: "recent", title: strings.t("browse.recent"), subtitle: strings.t("browse.recentHint") }
     ]
-    if (p && p.browse_artists) {
-      items.push({ kind: "category", action: "artists", title: strings.t("browse.artists"), subtitle: strings.t("browse.artistsHint") })
-    }
-    if (p && p.browse_albums) {
-      items.push({ kind: "category", action: "albums", title: strings.t("browse.albums"), subtitle: strings.t("browse.albumsHint") })
-    }
-    items.push({ kind: "category", action: "recent", title: strings.t("browse.recent"), subtitle: strings.t("browse.recentHint") })
     browseItems = items
   }
 
@@ -982,8 +848,6 @@ Item {
 
   function browseBack() {
     _browseToken += 1
-    _browsePending = null
-    if (browseProc.running) browseProc.running = false
     if (browseStack.length === 0) {
       browseRoot()
       return
@@ -1006,12 +870,6 @@ Item {
     } else if (action === "playlists") {
       browseTitle = strings.t("browse.playlists")
       startBrowse("playlists", "provider.playlists", { provider: searchProvider, limit: 50 })
-    } else if (action === "artists") {
-      browseTitle = strings.t("browse.artists")
-      startBrowse("artists", "provider.artists", { provider: searchProvider, limit: 60 })
-    } else if (action === "albums") {
-      browseTitle = strings.t("browse.albums")
-      startBrowse("albums", "provider.albums", { provider: searchProvider, limit: 60 })
     }
   }
 
@@ -1023,20 +881,20 @@ Item {
       return
     }
     _browseToken += 1
+    var token = _browseToken
     browseLoading = true
     browseError = ""
     browseItems = []
-    _browseRequest = request
-    var token = _browseToken
-    if (browseProc.running) {
-      _browsePending = { token: token, request: request, operation: operation, params: params }
-      browseProc.running = false
-      browseRestart.restart()
-      return
-    }
-    _browseRunningToken = token
-    browseProc.command = callArgs(operation, params)
-    browseProc.running = true
+    sendRpc(operation, params, function(ok, result, err) {
+      if (token !== root._browseToken) return
+      root.browseLoading = false
+      if (!ok || !result) {
+        root.browseError = err || strings.t("error.generic")
+        root.browseItems = []
+        return
+      }
+      root.applyBrowse(request, result)
+    })
   }
 
   function browseOpen(item) {
@@ -1050,24 +908,6 @@ Item {
       startBrowse("tracks", "provider.tracks", {
         provider: item.provider || searchProvider,
         playlist: item.id,
-        limit: 200
-      })
-    } else if (item.kind === "artist") {
-      pushBrowse()
-      browseTitle = item.title || ""
-      browseContext = null
-      startBrowse("albums", "provider.artist_albums", {
-        provider: item.provider || searchProvider,
-        artist: item.id,
-        limit: 100
-      })
-    } else if (item.kind === "album") {
-      pushBrowse()
-      browseTitle = item.title || ""
-      browseContext = { kind: "album", id: item.id, provider: item.provider || searchProvider, title: item.title || "" }
-      startBrowse("tracks", "provider.album_tracks", {
-        provider: item.provider || searchProvider,
-        album: item.id,
         limit: 200
       })
     } else if (item.kind === "track") {
@@ -1086,41 +926,6 @@ Item {
     }
   }
 
-  Process {
-    id: browseProc
-    running: false
-    stdout: StdioCollector { id: browseOut }
-    stderr: StdioCollector { id: browseErr }
-    onExited: function(code) {
-      if (root._browseRunningToken !== root._browseToken) return
-      root.browseLoading = false
-      var request = root._browseRequest
-      var result = root.resultOf(browseOut.text)
-      if (!result) {
-        root.browseError = root.errorOf(browseOut.text, browseErr.text)
-        root.browseItems = []
-        return
-      }
-      root.applyBrowse(request, result)
-    }
-  }
-
-  Timer {
-    id: browseRestart
-    interval: 60
-    repeat: false
-    onTriggered: {
-      if (!root._browsePending) return
-      var pending = root._browsePending
-      root._browsePending = null
-      if (pending.token !== root._browseToken) return
-      root._browseRequest = pending.request
-      root._browseRunningToken = pending.token
-      browseProc.command = root.callArgs(pending.operation, pending.params)
-      browseProc.running = true
-    }
-  }
-
   function browseCanPlayAll() {
     return browseContext !== null && browseContext.id !== undefined
   }
@@ -1132,11 +937,6 @@ Item {
         provider: browseContext.provider,
         playlist: browseContext.id,
         index: 0
-      })
-    } else if (browseContext.kind === "album") {
-      fire("provider.load_album", {
-        provider: browseContext.provider,
-        album: browseContext.id
       })
     }
     flash(strings.t("toast.playingAll"))
@@ -1155,32 +955,6 @@ Item {
           provider: list.provider || root.searchProvider,
           title: String(list.name || ""),
           subtitle: list.track_count ? strings.tn("browse.trackCount", list.track_count).arg(Commons.I18n.formatNumber(list.track_count)) : ""
-        })
-      }
-    } else if (request === "artists") {
-      var artists = result.artists || []
-      for (var a = 0; a < artists.length; a++) {
-        var artist = artists[a]
-        if (!artist) continue
-        items.push({
-          kind: "artist",
-          id: artist.id,
-          provider: root.searchProvider,
-          title: String(artist.name || ""),
-          subtitle: artist.album_count ? strings.tn("browse.albumCount", artist.album_count).arg(Commons.I18n.formatNumber(artist.album_count)) : ""
-        })
-      }
-    } else if (request === "albums") {
-      var albums = result.albums || []
-      for (var b = 0; b < albums.length; b++) {
-        var album = albums[b]
-        if (!album) continue
-        items.push({
-          kind: "album",
-          id: album.id,
-          provider: root.searchProvider,
-          title: String(album.name || ""),
-          subtitle: [album.artist, album.year, album.track_count ? strings.tn("browse.trackCount", album.track_count).arg(Commons.I18n.formatNumber(album.track_count)) : ""].filter(function(part) { return !!part }).join(" · ")
         })
       }
     } else if (request === "history") {
@@ -1225,7 +999,7 @@ Item {
   function _saveLyricsNudge() {
     Quickshell.execDetached([
       "sh", "-c",
-      "mkdir -p \"$HOME/.cache/cliamp\" && printf '%s' \"$1\" > \"$HOME/.cache/cliamp/lyrics_offset\"",
+      "mkdir -p \"$HOME/.cache/omarchy-music\" && printf '%s' \"$1\" > \"$HOME/.cache/omarchy-music/lyrics_offset\"",
       "--", String(trackLyricsNudgeSec)
     ])
   }
@@ -1243,7 +1017,7 @@ Item {
   Process {
     id: lyricsOffsetLoadProc
     running: false
-    command: ["sh", "-c", "cat \"$HOME/.cache/cliamp/lyrics_offset\" 2>/dev/null || true"]
+    command: ["sh", "-c", "cat \"$HOME/.cache/omarchy-music/lyrics_offset\" 2>/dev/null || cat \"$HOME/.cache/cliamp/lyrics_offset\" 2>/dev/null || true"]
     stdout: StdioCollector { id: lyricsOffsetOut }
     onExited: function(code) {
       var raw = String(lyricsOffsetOut.text || "").trim()
@@ -1287,14 +1061,13 @@ Item {
       _lyricsCache = copy
     }
     _lyricsTrackPath = ""
-    requestLyrics()
+    requestLyrics(true)
   }
 
-  function requestLyrics() {
+  function requestLyrics(forceRefresh) {
     _lyricsToken += 1
     var token = _lyricsToken
     if (!connected || !track || live) {
-      _lyricsPending = false
       _lyricsTrackPath = ""
       lyrics = []
       lyricsSynced = false
@@ -1305,9 +1078,8 @@ Item {
     }
     var curPath = String(track.path || "")
     _lyricsTrackPath = curPath
-    if (curPath && _lyricsCache && _lyricsCache[curPath]) {
+    if (!forceRefresh && curPath && _lyricsCache && _lyricsCache[curPath]) {
       var hit = _lyricsCache[curPath]
-      _lyricsPending = false
       lyricsLoading = false
       lyrics = hit.lyrics || []
       lyricsSynced = !!hit.synced
@@ -1320,28 +1092,10 @@ Item {
     lyricsWordSynced = false
     lyricsLoading = true
     lyricsError = ""
-    if (lyricsProc.running) {
-      _lyricsPending = true
-      lyricsProc.running = false
-      lyricsRestart.restart()
-      return
-    }
-    _lyricsRunningToken = token
-    lyricsProc.command = callArgs("lyrics")
-    lyricsProc.running = true
-  }
-
-  Process {
-    id: lyricsProc
-    running: false
-    stdout: StdioCollector { id: lyricsOut }
-    stderr: StdioCollector { id: lyricsErr }
-    onExited: function(code) {
-      if (root._lyricsPending || root._lyricsRunningToken !== root._lyricsToken) return
+    sendRpc("lyrics", { force: !!forceRefresh }, function(ok, result, err) {
+      if (token !== root._lyricsToken) return
       root.lyricsLoading = false
-      var targetPath = root._lyricsTrackPath
-      var result = root.resultOf(lyricsOut.text)
-      if (result && result.lyrics) {
+      if (ok && result && result.lyrics) {
         var cleaned = Model.normalizeLyrics(result.lyrics)
         var synced = Model.hasTimedLyrics(cleaned)
         var wordSynced = Model.hasWordSyncedLyrics(cleaned)
@@ -1350,36 +1104,19 @@ Item {
         root.lyricsSynced = synced
         root.lyricsWordSynced = wordSynced
         root.lyricsError = errMsg
-        root._cacheLyrics(targetPath, cleaned, synced, wordSynced, errMsg)
+        root._cacheLyrics(curPath, cleaned, synced, wordSynced, errMsg)
       } else {
         root.lyrics = []
         root.lyricsSynced = false
         root.lyricsWordSynced = false
-        var msg = root.errorOf(lyricsOut.text, lyricsErr.text)
+        var msg = String(err || strings.t("lyrics.empty"))
         if (msg.toLowerCase().indexOf("no lyrics") >= 0) {
           msg = strings.t("lyrics.empty")
-          root._cacheLyrics(targetPath, [], false, false, msg)
+          root._cacheLyrics(curPath, [], false, false, msg)
         }
         root.lyricsError = msg
       }
-    }
-  }
-
-  Timer {
-    id: lyricsRestart
-    interval: 80
-    repeat: false
-    onTriggered: {
-      if (!root._lyricsPending) return
-      root._lyricsPending = false
-      if (!root.connected || !root.track) {
-        root.lyricsLoading = false
-        return
-      }
-      root._lyricsRunningToken = root._lyricsToken
-      lyricsProc.command = root.callArgs("lyrics")
-      lyricsProc.running = true
-    }
+    })
   }
 
   // ------------------------------------------------------------------- audio
@@ -1403,10 +1140,26 @@ Item {
 
   function requestDevices() {
     requestSinkMetadata()
-    if (!connected || devicesProc.running) return
+    if (!connected) return
     devicesLoading = true
-    devicesProc.command = callArgs("device", { name: "list" })
-    devicesProc.running = true
+    sendRpc("device", { name: "list" }, function(ok, result) {
+      root.devicesLoading = false
+      if (ok && result && result.devices) {
+        root.devices = result.devices
+        for (var i = 0; i < result.devices.length; i++) {
+          if (result.devices[i] && result.devices[i].active && result.devices[i].name) {
+            root.device = String(result.devices[i].name)
+            break
+          }
+        }
+        if (root._cycleDeviceAfterLoad) {
+          root._cycleDeviceAfterLoad = false
+          if (root.devices.length > 0) root.cycleDevice()
+        }
+      } else {
+        root._cycleDeviceAfterLoad = false
+      }
+    })
   }
 
   function setDevice(name) {
@@ -1463,32 +1216,6 @@ Item {
     if (next) setDevice(next.name)
   }
 
-  Process {
-    id: devicesProc
-    running: false
-    stdout: StdioCollector { id: devicesOut }
-    stderr: StdioCollector { id: devicesErr }
-    onExited: function(code) {
-      root.devicesLoading = false
-      var result = root.resultOf(devicesOut.text)
-      if (result && result.devices) {
-        root.devices = result.devices
-        for (var i = 0; i < result.devices.length; i++) {
-          if (result.devices[i] && result.devices[i].active && result.devices[i].name) {
-            root.device = String(result.devices[i].name)
-            break
-          }
-        }
-        if (root._cycleDeviceAfterLoad) {
-          root._cycleDeviceAfterLoad = false
-          if (root.devices.length > 0) root.cycleDevice()
-        }
-      } else {
-        root._cycleDeviceAfterLoad = false
-      }
-    }
-  }
-
   // ------------------------------------------------------------------ timers
 
   Timer {
@@ -1533,7 +1260,7 @@ Item {
   // -------------------------------------------------------------- public API
 
   function requestPanelData() {
-    requestProviders()
+    if (!providersLoaded) requestProviders()
     requestDevices()
     requestQueue()
     requestPlayNext()
@@ -1544,6 +1271,7 @@ Item {
     return JSON.stringify({
       connected: connected,
       installed: installed,
+      missingDeps: missingDeps,
       state: playbackState,
       buffering: audioBuffering,
       title: title,

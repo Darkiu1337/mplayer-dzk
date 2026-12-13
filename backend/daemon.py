@@ -1,0 +1,838 @@
+#!/usr/bin/env python3
+"""Self-contained stdio JSON-RPC music daemon for the Omarchy plugin.
+
+Zero external pip dependencies. Uses lazy-started mpv for audio playback,
+YouTube Music Innertube + OAuth for search/playlists/autoplay, and
+LyricsPlus + LRCLIB + SponsorBlock for studio-grade word-synced lyrics.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import shutil
+import signal
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+# Ensure sibling modules resolve cleanly regardless of cwd.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from lyrics import LyricsEngine
+from mpv_client import EQ_PRESETS, MpvClient
+from mpris import MprisBridge
+from net import config_dir, install_ipv4_preference
+from ytmusic import YTMusicClient, extract_video_id
+
+PROVIDERS = [
+    {"key": "ytmusic", "name": "YouTube Music", "searchable": True},
+    {"key": "youtube", "name": "YouTube", "searchable": True},
+    {"key": "yt", "name": "YouTube (All)", "searchable": True},
+]
+
+
+class MusicDaemon:
+    def __init__(self) -> None:
+        install_ipv4_preference()
+        self._io_lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._pool = ThreadPoolExecutor(max_workers=6)
+
+        self._ytm = YTMusicClient()
+        self._lyrics = LyricsEngine()
+        self._mpv = MpvClient(on_state_change=self._emit_state, on_eof=self._on_track_eof)
+
+        # Playback & queue state
+        self._revision = 0
+        self._playlist_rev = 0
+        self._queue: list[dict[str, Any]] = []
+        self._index: int = -1
+        self._play_next: list[dict[str, Any]] = []
+        self._current_track: dict[str, Any] | None = None
+        self._playlist_name: str = ""
+        self._shuffle: bool = False
+        self._repeat: str = "Off"  # Off | All | One
+        self._resolving: bool = False
+        self._load_gen: int = 0
+        self._stream_error: str = ""
+
+        # Persistent user library
+        self._favorites: list[dict[str, Any]] = []
+        self._fav_paths: set[str] = set()
+        self._history: list[dict[str, Any]] = []
+        self._load_persisted()
+
+        self._mpris = MprisBridge(
+            {
+                "toggle": self.op_toggle,
+                "play": self.op_play,
+                "pause": self.op_pause,
+                "stop": self.op_stop,
+                "next": self.op_next,
+                "prev": self.op_prev,
+                "seek": lambda d: self._mpv.seek_relative(d),
+            }
+        )
+
+    # ------------------------------------------------------------ persistence
+
+    def _state_path(self) -> Path:
+        return config_dir() / "state.json"
+
+    def _favorites_path(self) -> Path:
+        return config_dir() / "favorites.json"
+
+    def _history_path(self) -> Path:
+        return config_dir() / "history.json"
+
+    def _load_persisted(self) -> None:
+        try:
+            if self._favorites_path().exists():
+                favs = json.loads(self._favorites_path().read_text("utf-8"))
+                if isinstance(favs, list):
+                    self._favorites = favs
+                    self._fav_paths = {str(t.get("path") or "") for t in favs if isinstance(t, dict)}
+        except Exception:
+            pass
+        try:
+            if self._history_path().exists():
+                hist = json.loads(self._history_path().read_text("utf-8"))
+                if isinstance(hist, list):
+                    self._history = hist[:200]
+        except Exception:
+            pass
+        try:
+            if self._state_path().exists():
+                st = json.loads(self._state_path().read_text("utf-8"))
+                if isinstance(st, dict):
+                    self._mpv.volume_db = float(st.get("volume_db", 0.0))
+                    self._mpv.speed = float(st.get("speed", 1.0))
+                    eq = str(st.get("eq_preset") or "Flat")
+                    self._mpv.eq_preset = eq if eq in EQ_PRESETS else "Flat"
+                    self._mpv.mono = bool(st.get("mono", False))
+                    self._shuffle = bool(st.get("shuffle", False))
+                    rep = str(st.get("repeat") or "Off")
+                    self._repeat = rep if rep in ("Off", "All", "One") else "Off"
+                    self._playlist_name = str(st.get("playlist_name") or "")
+                    q = st.get("queue")
+                    if isinstance(q, list) and q:
+                        self._queue = q[:500]
+                        idx = int(st.get("index", 0))
+                        self._index = max(0, min(len(self._queue) - 1, idx))
+                        self._current_track = self._queue[self._index]
+        except Exception:
+            pass
+
+    def _save_state_async(self) -> None:
+        with self._state_lock:
+            payload = {
+                "volume_db": self._mpv.volume_db,
+                "speed": self._mpv.speed,
+                "eq_preset": self._mpv.eq_preset,
+                "mono": self._mpv.mono,
+                "shuffle": self._shuffle,
+                "repeat": self._repeat,
+                "playlist_name": self._playlist_name,
+                "index": self._index,
+                "queue": self._queue[:500],
+            }
+
+        def _write() -> None:
+            try:
+                p = self._state_path()
+                tmp = p.with_suffix(".tmp")
+                tmp.write_text(json.dumps(payload), encoding="utf-8")
+                tmp.replace(p)
+            except Exception:
+                pass
+
+        self._pool.submit(_write)
+
+    def _save_favorites_async(self) -> None:
+        with self._state_lock:
+            favs = list(self._favorites)
+
+        def _write() -> None:
+            try:
+                p = self._favorites_path()
+                tmp = p.with_suffix(".tmp")
+                tmp.write_text(json.dumps(favs, indent=2), encoding="utf-8")
+                tmp.replace(p)
+            except Exception:
+                pass
+
+        self._pool.submit(_write)
+
+    def _record_history(self, track: dict[str, Any]) -> None:
+        entry = {
+            "track": dict(track),
+            "played_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        with self._state_lock:
+            path = str(track.get("path") or "")
+            self._history = [h for h in self._history if str((h.get("track") or {}).get("path") or "") != path]
+            self._history.insert(0, entry)
+            self._history = self._history[:200]
+            hist_copy = list(self._history)
+
+        def _write() -> None:
+            try:
+                p = self._history_path()
+                tmp = p.with_suffix(".tmp")
+                tmp.write_text(json.dumps(hist_copy), encoding="utf-8")
+                tmp.replace(p)
+            except Exception:
+                pass
+
+        self._pool.submit(_write)
+
+    # --------------------------------------------------------------- snapshot
+
+    def _annotate_track(self, track: dict[str, Any] | None, index: int = -1) -> dict[str, Any] | None:
+        if not track:
+            return None
+        out = dict(track)
+        out["bookmark"] = str(track.get("path") or "") in self._fav_paths
+        if index >= 0:
+            out["index"] = index
+        return out
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._state_lock:
+            self._revision += 1
+            track = self._annotate_track(self._current_track, self._index)
+            dur = self._mpv.duration
+            if dur <= 0 and track:
+                dur = float(track.get("duration_secs") or track.get("duration") or 0)
+            buffering = self._resolving or self._mpv.is_buffering()
+            state = self._mpv.state
+            if self._resolving and state == "stopped":
+                state = "playing"
+            err = self._stream_error or self._mpv._stream_error
+            snap = {
+                "revision": self._revision,
+                "playlist_revision": self._playlist_rev,
+                "state": state,
+                "buffering": buffering,
+                "track": track,
+                "logical_track": track,
+                "position": round(self._mpv.position, 3),
+                "duration": round(dur, 3),
+                "seekable": bool(self._mpv.seekable or (track and dur > 0)),
+                "volume": round(self._mpv.volume_db, 2),
+                "playlist": self._playlist_name,
+                "index": self._index,
+                "total": len(self._queue),
+                "play_next_total": len(self._play_next),
+                "shuffle": self._shuffle,
+                "repeat": self._repeat,
+                "mono": self._mpv.mono,
+                "speed": self._mpv.speed,
+                "eq_preset": self._mpv.eq_preset,
+                "eq_bands": EQ_PRESETS.get(self._mpv.eq_preset, EQ_PRESETS["Flat"]),
+                "device": self._mpv.device,
+                "stream_error": err,
+                "oauth_ready": self._ytm.has_oauth(),
+            }
+        return snap
+
+    def _write_json(self, obj: dict[str, Any]) -> None:
+        line = json.dumps(obj, separators=(",", ":")) + "\n"
+        with self._io_lock:
+            try:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+            except BrokenPipeError:
+                os._exit(0)
+
+    def _emit_state(self) -> None:
+        snap = self.snapshot()
+        self._mpris.update(snap)
+        self._write_json({"event": "runtime.state", "data": snap})
+
+    # --------------------------------------------------------- playback core
+
+    def _prefetch_neighbors(self) -> None:
+        with self._state_lock:
+            targets: list[str] = []
+            if self._play_next:
+                targets.append(str(self._play_next[0].get("path") or ""))
+            if self._queue and self._index >= 0:
+                nxt = self._index + 1
+                if nxt < len(self._queue):
+                    targets.append(str(self._queue[nxt].get("path") or ""))
+                prv = self._index - 1
+                if prv >= 0:
+                    targets.append(str(self._queue[prv].get("path") or ""))
+        for p in targets[:2]:
+            if p:
+                self._ytm.prefetch_url(p)
+
+    def _play_track_obj(self, track: dict[str, Any]) -> None:
+        with self._state_lock:
+            self._load_gen += 1
+            gen = self._load_gen
+            self._current_track = dict(track)
+            self._resolving = True
+            self._stream_error = ""
+            self._mpv.position = 0.0
+            self._mpv.duration = float(track.get("duration_secs") or 0)
+        self._emit_state()
+        self._save_state_async()
+
+        def _worker() -> None:
+            path = str(track.get("path") or "")
+            try:
+                media_url = self._ytm.resolve_stream_url(path)
+            except Exception as exc:
+                with self._state_lock:
+                    if gen != self._load_gen:
+                        return
+                    self._resolving = False
+                    self._stream_error = str(exc)
+                self._emit_state()
+                return
+
+            with self._state_lock:
+                if gen != self._load_gen:
+                    return
+                self._resolving = False
+            try:
+                self._mpv.load_url(media_url)
+            except Exception as exc:
+                with self._state_lock:
+                    if gen != self._load_gen:
+                        return
+                    self._stream_error = str(exc)
+                self._emit_state()
+                return
+
+            self._record_history(track)
+            self._prefetch_neighbors()
+
+        self._pool.submit(_worker)
+
+    def _on_track_eof(self) -> None:
+        with self._state_lock:
+            if self._repeat == "One" and self._current_track:
+                track = dict(self._current_track)
+                self._play_track_obj(track)
+                return
+        self.op_next()
+
+    def _seed_autoplay_if_needed(self, seed_track: dict[str, Any]) -> None:
+        vid = extract_video_id(str(seed_track.get("path") or ""))
+        if not vid:
+            return
+
+        def _worker() -> None:
+            radio = self._ytm.radio_tracks(vid, limit=25)
+            if not radio:
+                return
+            with self._state_lock:
+                existing = {str(t.get("path") or "") for t in self._queue}
+                added = [t for t in radio if t["path"] not in existing]
+                if added:
+                    self._queue.extend(added)
+                    self._playlist_rev += 1
+            self._emit_state()
+            self._prefetch_neighbors()
+            self._save_state_async()
+
+        self._pool.submit(_worker)
+
+    # ------------------------------------------------------------ operations
+
+    def op_toggle(self) -> None:
+        with self._state_lock:
+            st = self._mpv.state
+            cur = self._current_track
+            if st == "playing":
+                self._mpv.set_pause(True)
+            elif st == "paused":
+                self._mpv.set_pause(False)
+            elif cur:
+                self._play_track_obj(cur)
+            elif self._queue:
+                self._index = max(0, self._index)
+                self._play_track_obj(self._queue[self._index])
+
+    def op_play(self) -> None:
+        with self._state_lock:
+            if self._mpv.state == "paused":
+                self._mpv.set_pause(False)
+            elif self._mpv.state == "stopped" and self._current_track:
+                self._play_track_obj(self._current_track)
+            elif self._mpv.state == "stopped" and self._queue:
+                self._index = max(0, self._index)
+                self._play_track_obj(self._queue[self._index])
+
+    def op_pause(self) -> None:
+        self._mpv.set_pause(True)
+
+    def op_stop(self) -> None:
+        with self._state_lock:
+            self._load_gen += 1
+            self._resolving = False
+        self._mpv.stop()
+
+    def op_next(self) -> None:
+        with self._state_lock:
+            if self._play_next:
+                nxt = self._play_next.pop(0)
+                self._playlist_rev += 1
+                self._play_track_obj(nxt)
+                return
+            if not self._queue:
+                self._mpv.stop()
+                return
+            if self._shuffle and len(self._queue) > 1:
+                choices = [i for i in range(len(self._queue)) if i != self._index]
+                self._index = random.choice(choices)
+            elif self._index + 1 < len(self._queue):
+                self._index += 1
+            elif self._repeat == "All":
+                self._index = 0
+            else:
+                # Try RDAMVM autoplay at end of queue!
+                seed = self._current_track or self._queue[-1]
+                self._mpv.stop()
+                self._seed_autoplay_and_play(seed)
+                return
+            track = self._queue[self._index]
+        self._play_track_obj(track)
+
+    def _seed_autoplay_and_play(self, seed: dict[str, Any]) -> None:
+        vid = extract_video_id(str(seed.get("path") or ""))
+        if not vid:
+            return
+
+        def _worker() -> None:
+            radio = self._ytm.radio_tracks(vid, limit=25)
+            if not radio:
+                return
+            with self._state_lock:
+                existing = {str(t.get("path") or "") for t in self._queue}
+                added = [t for t in radio if t["path"] not in existing]
+                if not added:
+                    return
+                start_idx = len(self._queue)
+                self._queue.extend(added)
+                self._index = start_idx
+                self._playlist_rev += 1
+                track = self._queue[self._index]
+            self._play_track_obj(track)
+
+        self._pool.submit(_worker)
+
+    def op_prev(self) -> None:
+        with self._state_lock:
+            if self._mpv.position > 4.0 and self._mpv.is_running():
+                self._mpv.seek_absolute(0.0)
+                return
+            if not self._queue:
+                return
+            if self._index > 0:
+                self._index -= 1
+            elif self._repeat == "All":
+                self._index = len(self._queue) - 1
+            else:
+                self._index = 0
+            track = self._queue[self._index]
+        self._play_track_obj(track)
+
+    def dispatch(self, req_id: Any, op: str, params: dict[str, Any]) -> None:
+        # Fast non-blocking transport / settings ops run immediately;
+        # network/IO ops run on worker pool so controls never block.
+        if op in (
+            "provider.search",
+            "provider.playlists",
+            "provider.tracks",
+            "provider.load",
+            "lyrics",
+            "url.load",
+            "save",
+            "device",
+            "deps.check",
+        ):
+            self._pool.submit(self._run_dispatch, req_id, op, params)
+        else:
+            self._run_dispatch(req_id, op, params)
+
+    def _reply(self, req_id: Any, ok: bool, result: Any = None, error: str = "") -> None:
+        if req_id is None:
+            return
+        msg: dict[str, Any] = {"id": req_id, "ok": ok}
+        if ok:
+            msg["result"] = result if result is not None else {"ok": True}
+        else:
+            msg["error"] = error or "operation failed"
+        self._write_json(msg)
+
+    def _run_dispatch(self, req_id: Any, op: str, params: dict[str, Any]) -> None:
+        try:
+            res = self._handle_op(op, params or {})
+            self._reply(req_id, True, res)
+        except Exception as exc:
+            self._reply(req_id, False, error=str(exc))
+
+    def _handle_op(self, op: str, p: dict[str, Any]) -> dict[str, Any]:
+        if op == "state.get":
+            return {"snapshot": self.snapshot()}
+
+        if op == "deps.check":
+            missing = [b for b in ("mpv", "yt-dlp", "ffmpeg") if not shutil.which(b)]
+            return {"missing": missing, "oauth_ready": self._ytm.has_oauth()}
+
+        if op == "toggle":
+            self.op_toggle()
+            return {"ok": True}
+        if op == "play":
+            self.op_play()
+            return {"ok": True}
+        if op == "pause":
+            self.op_pause()
+            return {"ok": True}
+        if op == "stop":
+            self.op_stop()
+            return {"ok": True}
+        if op == "next":
+            self.op_next()
+            return {"ok": True}
+        if op == "prev":
+            self.op_prev()
+            return {"ok": True}
+
+        if op == "seek":
+            self._mpv.seek_relative(float(p.get("value") or 0))
+            return {"ok": True}
+        if op == "seek.absolute":
+            self._mpv.seek_absolute(float(p.get("value") or 0))
+            return {"ok": True}
+        if op == "volume":
+            self._mpv.set_volume_db(float(p.get("value") or 0))
+            self._save_state_async()
+            return {"ok": True, "volume": self._mpv.volume_db}
+        if op == "speed":
+            self._mpv.set_speed(float(p.get("value") or 1))
+            self._save_state_async()
+            return {"ok": True, "speed": self._mpv.speed}
+        if op == "eq":
+            self._mpv.set_eq(str(p.get("name") or "Flat"))
+            self._save_state_async()
+            return {"ok": True}
+        if op == "mono":
+            self._mpv.set_mono(not self._mpv.mono)
+            self._save_state_async()
+            return {"ok": True}
+
+        if op == "shuffle":
+            with self._state_lock:
+                self._shuffle = not self._shuffle
+            self._emit_state()
+            self._save_state_async()
+            return {"ok": True}
+        if op == "repeat":
+            order = ["Off", "All", "One"]
+            with self._state_lock:
+                name = str(p.get("name") or "cycle").lower()
+                if name == "off":
+                    self._repeat = "Off"
+                elif name == "all":
+                    self._repeat = "All"
+                elif name == "one":
+                    self._repeat = "One"
+                else:
+                    self._repeat = order[(order.index(self._repeat) + 1) % len(order)]
+            self._emit_state()
+            self._save_state_async()
+            return {"ok": True}
+
+        if op == "device":
+            name = str(p.get("name") or "list")
+            if name == "list":
+                devs = self._mpv.list_devices()
+                self._emit_state()
+                return {"ok": True, "devices": devs}
+            self._mpv.set_device(name)
+            return {"ok": True}
+
+        if op == "playlist.bookmark":
+            track = p.get("track") or self._current_track
+            if not isinstance(track, dict) or not track.get("path"):
+                raise ValueError("no track to bookmark")
+            path = str(track["path"])
+            with self._state_lock:
+                if path in self._fav_paths:
+                    self._fav_paths.discard(path)
+                    self._favorites = [t for t in self._favorites if str(t.get("path") or "") != path]
+                else:
+                    self._fav_paths.add(path)
+                    self._favorites.insert(0, dict(track))
+            self._save_favorites_async()
+            self._emit_state()
+            return {"ok": True}
+
+        if op == "save":
+            with self._state_lock:
+                track = dict(self._current_track) if self._current_track else None
+            if not track:
+                raise ValueError("no current track")
+            dest = self._ytm.download_track(track)
+            return {"ok": True, "path": dest}
+
+        if op == "url.load":
+            raw = str(p.get("path") or "").strip()
+            if not raw:
+                raise ValueError("empty URL")
+            if "playlist?list=" in raw or "&list=" in raw:
+                tracks = self._ytm._ytdlp_playlist(raw)
+                if tracks:
+                    with self._state_lock:
+                        self._queue = tracks
+                        self._index = 0
+                        self._playlist_name = "url"
+                        self._playlist_rev += 1
+                    self._play_track_obj(tracks[0])
+                    return {"ok": True, "total": len(tracks)}
+            meta = self._ytm.resolve_metadata(raw)
+            if not meta:
+                raise ValueError("could not resolve URL")
+            with self._state_lock:
+                self._queue = [meta]
+                self._index = 0
+                self._playlist_name = "url"
+                self._playlist_rev += 1
+            self._play_track_obj(meta)
+            self._seed_autoplay_if_needed(meta)
+            return {"ok": True}
+
+        if op == "queue.list":
+            offset = max(0, int(p.get("offset") or 0))
+            limit = max(1, min(500, int(p.get("limit") or 500)))
+            with self._state_lock:
+                page = [
+                    self._annotate_track(t, offset + i)
+                    for i, t in enumerate(self._queue[offset : offset + limit])
+                ]
+                total = len(self._queue)
+            return {"tracks": page, "total": total}
+
+        if op == "queue.play":
+            idx = int(p.get("index", -1))
+            with self._state_lock:
+                if idx < 0 or idx >= len(self._queue):
+                    raise ValueError("index out of range")
+                self._index = idx
+                track = self._queue[idx]
+            self._play_track_obj(track)
+            return {"ok": True}
+
+        if op == "queue.remove":
+            idx = int(p.get("index", -1))
+            with self._state_lock:
+                if 0 <= idx < len(self._queue):
+                    self._queue.pop(idx)
+                    if idx < self._index:
+                        self._index -= 1
+                    elif idx == self._index:
+                        self._index = min(self._index, len(self._queue) - 1)
+                    self._playlist_rev += 1
+            self._emit_state()
+            self._save_state_async()
+            return {"ok": True}
+
+        if op == "queue.move":
+            frm = int(p.get("index", -1))
+            to = int(p.get("to", -1))
+            with self._state_lock:
+                if 0 <= frm < len(self._queue) and 0 <= to < len(self._queue) and frm != to:
+                    item = self._queue.pop(frm)
+                    self._queue.insert(to, item)
+                    if self._index == frm:
+                        self._index = to
+                    elif frm < self._index <= to:
+                        self._index -= 1
+                    elif to <= self._index < frm:
+                        self._index += 1
+                    self._playlist_rev += 1
+            self._emit_state()
+            self._save_state_async()
+            return {"ok": True}
+
+        if op == "queue.clear":
+            with self._state_lock:
+                self._queue = []
+                self._index = -1
+                self._current_track = None
+                self._playlist_rev += 1
+            self.op_stop()
+            self._save_state_async()
+            return {"ok": True}
+
+        if op == "playnext.list":
+            with self._state_lock:
+                items = [self._annotate_track(t, i) for i, t in enumerate(self._play_next)]
+            return {"tracks": items, "total": len(items)}
+
+        if op == "playnext.remove":
+            idx = int(p.get("index", -1))
+            with self._state_lock:
+                if 0 <= idx < len(self._play_next):
+                    self._play_next.pop(idx)
+                    self._playlist_rev += 1
+            self._emit_state()
+            return {"ok": True}
+
+        if op == "playnext.clear":
+            with self._state_lock:
+                self._play_next = []
+                self._playlist_rev += 1
+            self._emit_state()
+            return {"ok": True}
+
+        if op == "track.play":
+            track = p.get("track")
+            if not isinstance(track, dict) or not track.get("path"):
+                raise ValueError("invalid track")
+            with self._state_lock:
+                self._queue = [dict(track)]
+                self._index = 0
+                self._playlist_name = "ytmusic:radio"
+                self._playlist_rev += 1
+            self._play_track_obj(track)
+            self._seed_autoplay_if_needed(track)
+            return {"ok": True}
+
+        if op == "track.queue":
+            track = p.get("track")
+            if not isinstance(track, dict) or not track.get("path"):
+                raise ValueError("invalid track")
+            with self._state_lock:
+                self._play_next.append(dict(track))
+                self._playlist_rev += 1
+            self._emit_state()
+            self._prefetch_neighbors()
+            return {"ok": True}
+
+        if op == "provider.list":
+            return {"providers": PROVIDERS}
+
+        if op == "provider.search":
+            query = str(p.get("query") or "")
+            prov = str(p.get("provider") or "ytmusic")
+            limit = max(1, min(50, int(p.get("limit") or 20)))
+            offset = max(0, int(p.get("offset") or 0))
+            tracks = self._ytm.search(query, provider=prov, limit=offset + limit)
+            page = [self._annotate_track(t) for t in tracks[offset : offset + limit]]
+            return {"tracks": page, "total": len(tracks)}
+
+        if op == "provider.playlists":
+            pls = list(self._ytm.playlists())
+            with self._state_lock:
+                fav_count = len(self._favorites)
+            if fav_count > 0:
+                pls.insert(0, {"id": "__favorites__", "name": "Favorites", "provider": "ytmusic", "track_count": fav_count})
+            return {"playlists": pls}
+
+        if op == "provider.tracks":
+            pid = str(p.get("playlist") or "")
+            if pid == "__favorites__":
+                with self._state_lock:
+                    tracks = [self._annotate_track(t, i) for i, t in enumerate(self._favorites)]
+                return {"tracks": tracks, "total": len(tracks)}
+            tracks = self._ytm.playlist_tracks(pid)
+            return {"tracks": [self._annotate_track(t, i) for i, t in enumerate(tracks)], "total": len(tracks)}
+
+        if op == "provider.load":
+            pid = str(p.get("playlist") or "")
+            idx = max(0, int(p.get("index") or 0))
+            if pid == "__favorites__":
+                with self._state_lock:
+                    tracks = list(self._favorites)
+            else:
+                tracks = self._ytm.playlist_tracks(pid)
+            if not tracks:
+                raise ValueError("playlist is empty")
+            idx = min(idx, len(tracks) - 1)
+            with self._state_lock:
+                self._queue = tracks
+                self._index = idx
+                self._playlist_name = f"ytmusic:{pid}"
+                self._playlist_rev += 1
+            self._play_track_obj(tracks[idx])
+            return {"ok": True, "total": len(tracks)}
+
+        if op == "history":
+            limit = max(1, min(200, int(p.get("limit") or 80)))
+            with self._state_lock:
+                return {"history": self._history[:limit]}
+
+        if op == "lyrics":
+            with self._state_lock:
+                track = dict(self._current_track) if self._current_track else None
+                dur = self._mpv.duration
+            if not track:
+                raise ValueError("no lyrics found")
+            if dur <= 0:
+                dur = float(track.get("duration_secs") or 0)
+            lines = self._lyrics.lookup(
+                artist=str(track.get("artist") or ""),
+                title=str(track.get("title") or ""),
+                track_path=str(track.get("path") or ""),
+                duration=dur,
+                force=bool(p.get("force")),
+            )
+            if not lines:
+                raise ValueError("no lyrics found")
+            return {"lyrics": lines}
+
+        raise ValueError(f"unknown operation: {op}")
+
+    def run(self) -> None:
+        # Emit initial snapshot immediately so the plugin connects on startup.
+        self._emit_state()
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            op = str(msg.get("op") or "")
+            if not op:
+                continue
+            self.dispatch(msg.get("id"), op, msg.get("params") or {})
+
+    def shutdown(self) -> None:
+        self._mpris.stop()
+        self._mpv.stop_process()
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+
+def main() -> None:
+    daemon = MusicDaemon()
+
+    def _sig(_signum: int, _frame: Any) -> None:
+        daemon.shutdown()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _sig)
+    signal.signal(signal.SIGINT, _sig)
+    try:
+        daemon.run()
+    finally:
+        daemon.shutdown()
+
+
+if __name__ == "__main__":
+    main()

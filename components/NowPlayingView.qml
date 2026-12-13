@@ -14,7 +14,7 @@ Item {
   property bool showAlbumArt: true
   property bool textEditing: false
 
-  readonly property bool online: service ? service.connected : false
+  readonly property bool online: service ? (service.connected && service.installed) : false
   readonly property bool playing: service ? service.playing : false
   readonly property bool muted: service ? service.muted : false
   readonly property bool live: service ? service.live : false
@@ -171,7 +171,9 @@ Item {
         width: parent.width
         textFormat: Text.PlainText
         text: root.service && !root.service.installed
-          ? root.strings.t("offline.notInstalled")
+          ? (root.service.missingDeps && root.service.missingDeps.length > 0
+              ? root.strings.t("offline.missingDeps").arg(root.service.missingDeps.join(", "))
+              : root.strings.t("offline.notInstalled"))
           : root.strings.t("offline.body")
         color: Qt.darker(root.foreground, 1.35)
         font.family: Style.font.family
@@ -181,9 +183,9 @@ Item {
 
       Row {
         spacing: Style.space(8)
-        visible: !!(root.service && root.service.installed)
         Button {
           anchors.verticalCenter: parent.verticalCenter
+          visible: !!(root.service && root.service.installed)
           text: root.strings.t("offline.start")
           bordered: true
           focusable: false
@@ -191,10 +193,10 @@ Item {
         }
         Button {
           anchors.verticalCenter: parent.verticalCenter
-          text: root.strings.t("offline.tui")
-          bordered: false
+          text: root.strings.t("offline.setup")
+          bordered: !(root.service && root.service.installed)
           focusable: false
-          onClicked: if (root.service) root.service.openTui()
+          onClicked: if (root.service) root.service.runSetup()
         }
       }
     }
