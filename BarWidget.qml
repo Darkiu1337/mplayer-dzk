@@ -446,7 +446,7 @@ BarWidget {
       anchors.verticalCenter: parent.verticalCenter
       visible: root.hasLabel || barEq.visible
       onVisibleChanged: root.injectPanel()
-      implicitWidth: infoRow.implicitWidth + (visible ? Style.space(8) : 0)
+      implicitWidth: infoRow.implicitWidth + (visible ? Style.space(6) : 0)
       implicitHeight: Math.max(Style.space(18), root.barSize - Style.space(6))
       width: implicitWidth
       height: implicitHeight
@@ -460,7 +460,7 @@ BarWidget {
       Row {
         id: infoRow
         anchors.centerIn: parent
-        spacing: Style.space(6)
+        spacing: Style.space(8)
 
         Item {
           id: labelClip
@@ -530,7 +530,7 @@ BarWidget {
           visible: root.showEqualizer && !root.verticalBar && (root.online || root.demo) && root.playing
           active: visible && !root.buffering && (!root.bar || !root.bar.barHidden) && !root.underFullscreen
           color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.85)
-          width: visible ? Style.space(15) : 0
+          width: visible ? barEq.implicitWidth : 0
         }
       }
 
@@ -575,7 +575,7 @@ BarWidget {
       // Add a small cushion over TextMetrics (width vs advanceWidth/kerning) so
       // fitting lines never get clipped or elided by a few pixels.
       readonly property int measuredLyricWidth: rawTextWidth > 0 ? rawTextWidth + Style.space(6) : 0
-      readonly property int padX: Style.space(4)
+      readonly property int padX: Style.space(3)
       readonly property int maxClipWidth: Math.max(Style.space(60), root.maxBarLyricWidth - padX * 2)
       readonly property int targetWidth: root.hasLiveLyric
         ? Math.min(root.maxBarLyricWidth, measuredLyricWidth + padX * 2)
@@ -753,9 +753,9 @@ BarWidget {
   Item {
     id: progressBar
     visible: root.showProgress && root.duration > 0 && !root.verticalBar && !root.opened && (root.online || root.demo)
-    x: infoBox.visible ? (contentRow.x + infoBox.x + Style.space(4)) : contentRow.x
+    x: infoBox.visible ? (contentRow.x + infoBox.x + Style.space(3)) : contentRow.x
     y: parent.height - height - Style.space(2)
-    width: infoBox.visible ? Math.max(0, infoBox.width - Style.space(8)) : contentRow.width
+    width: infoBox.visible ? Math.max(0, infoBox.width - Style.space(6)) : contentRow.width
     height: Math.max(1, Style.space(2))
 
     Rectangle {
@@ -780,9 +780,9 @@ BarWidget {
     id: activeUnderline
     visible: root.opened && !root.verticalBar
     readonly property Item targetItem: infoBox.visible ? infoBox : transportRevealZone
-    x: contentRow.x + targetItem.x + Style.space(4)
+    x: contentRow.x + targetItem.x + Style.space(3)
     y: parent.height - height - Style.space(1)
-    width: Math.max(Style.space(16), targetItem.width - Style.space(8))
+    width: Math.max(Style.space(16), targetItem.width - Style.space(6))
     height: Math.max(2, Style.space(2))
     radius: height / 2
     color: root.accent

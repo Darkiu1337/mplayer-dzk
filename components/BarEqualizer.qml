@@ -12,7 +12,7 @@ Item {
   property int barCount: 4
   property real phase: 0
 
-  implicitWidth: Style.space(15)
+  implicitWidth: eqRow.implicitWidth
   implicitHeight: Style.space(13)
 
   Timer {
@@ -23,6 +23,7 @@ Item {
   }
 
   Row {
+    id: eqRow
     anchors.centerIn: parent
     spacing: Math.max(1, Style.space(1))
 
