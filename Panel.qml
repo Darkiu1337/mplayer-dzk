@@ -10,17 +10,17 @@ import "components"
 Panel {
   id: root
 
-  moduleName: "dzk.cliamp"
+  moduleName: "mplayer-dzk"
   manageIpc: false
 
   property var anchorItem: null
   property var hostWidget: null
-  property var cliamp: null
+  property var player: null
   property int preferredWidth: 480
 
   property int tab: 0
 
-  readonly property var service: cliamp
+  readonly property var service: player
   readonly property bool online: service ? service.connected : false
   property var view: null
   readonly property bool viewTextEditing: !!(root.view && root.view.textEditing === true)

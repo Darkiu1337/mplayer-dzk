@@ -105,7 +105,6 @@ function trackSubtitle(track) {
 
 function providerLabel(key) {
   var labels = {
-    cliamp: "cliamp radio",
     radio: "Radio",
     local: "Local",
     podcast: "Podcasts",
@@ -377,7 +376,7 @@ function formatPlayedAt(value) {
 
 function isUrl(text) {
   var value = String(text || "").trim()
-  return /^(https?|cliamp):\/\//i.test(value)
+  return /^https?:\/\//i.test(value)
 }
 
 function totalDuration(tracks) {

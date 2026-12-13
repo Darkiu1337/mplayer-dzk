@@ -5,16 +5,16 @@ import qs.Ui
 import "components"
 import "Model.js" as Model
 
-// Bar entry for cliamp: leading workspace separator, compact transport cluster
+// Bar entry for mplayer-dzk: leading workspace separator, compact transport cluster
 // (previous, play/pause, next), now-playing label with clean elide/marquee,
 // animated equalizer, live synced lyrics after the equalizer, and a thin
 // progress line underneath the track title.
 BarWidget {
   id: root
-  moduleName: "dzk.cliamp"
+  moduleName: "mplayer-dzk"
 
-  readonly property var cliamp: bar && bar.shell ? bar.shell.serviceFor(moduleName) : null
-  readonly property bool demo: cliamp === null
+  readonly property var player: bar && bar.shell ? bar.shell.serviceFor(moduleName) : null
+  readonly property bool demo: player === null
 
   // Preview-only state so `omarchy agent look plugin --set ...` can show every
   // visual state without a running player.
@@ -27,18 +27,18 @@ BarWidget {
   property real demoPosition: 83
   property real demoDuration: 293
 
-  readonly property bool online: cliamp ? cliamp.connected : false
-  readonly property bool playing: cliamp ? cliamp.playing : demoState === "playing"
-  readonly property bool buffering: cliamp ? cliamp.audioBuffering : false
-  readonly property string stateName: cliamp ? cliamp.playbackState : demoState
-  readonly property string title: cliamp ? cliamp.title : demoTitle
-  readonly property string artist: cliamp ? cliamp.artist : demoArtist
-  readonly property string albumName: cliamp ? cliamp.album : demoAlbum
-  readonly property string notice: cliamp ? (cliamp.badge !== "" ? cliamp.badge : cliamp.toast) : ""
-  readonly property string liveLyric: cliamp ? cliamp.currentLyric : demoLyric
-  readonly property real liveLyricProgress: cliamp ? cliamp.currentLyricProgress : demoLyricProgress
-  readonly property real position: cliamp ? cliamp.position : demoPosition
-  readonly property real duration: cliamp ? cliamp.duration : demoDuration
+  readonly property bool online: player ? player.connected : false
+  readonly property bool playing: player ? player.playing : demoState === "playing"
+  readonly property bool buffering: player ? player.audioBuffering : false
+  readonly property string stateName: player ? player.playbackState : demoState
+  readonly property string title: player ? player.title : demoTitle
+  readonly property string artist: player ? player.artist : demoArtist
+  readonly property string albumName: player ? player.album : demoAlbum
+  readonly property string notice: player ? (player.badge !== "" ? player.badge : player.toast) : ""
+  readonly property string liveLyric: player ? player.currentLyric : demoLyric
+  readonly property real liveLyricProgress: player ? player.currentLyricProgress : demoLyricProgress
+  readonly property real position: player ? player.position : demoPosition
+  readonly property real duration: player ? player.duration : demoDuration
   readonly property real progress: duration > 0 ? Math.max(0, Math.min(1, position / duration)) : 0
 
   readonly property string labelMode: setting("labelMode", "titleArtist")
@@ -101,7 +101,7 @@ BarWidget {
   }
   function open() {
     if (panelLoader.item) panelLoader.item.open()
-    if (cliamp) cliamp.requestPanelData()
+    if (player) player.requestPanelData()
   }
   function openLyrics() {
     if (panelLoader.item && panelLoader.item.openLyrics) panelLoader.item.openLyrics()
@@ -121,9 +121,9 @@ BarWidget {
       var state = root.stateName === "playing" ? strings.t("state.playing")
         : root.stateName === "paused" ? strings.t("state.paused") : strings.t("state.stopped")
       var line = state
-      if (root.cliamp && root.cliamp.live) line += "  " + strings.t("now.live")
+      if (root.player && root.player.live) line += "  " + strings.t("now.live")
       else if (root.duration > 0) line += "  " + Model.formatTime(root.position) + " / " + Model.formatTime(root.duration)
-      if (root.cliamp) line += "  ·  " + Model.formatDb(root.cliamp.volumeDb)
+      if (root.player) line += "  ·  " + Model.formatDb(root.player.volumeDb)
       parts.push(line)
     } else {
       parts.push(strings.t("bar.offline"))
@@ -137,10 +137,10 @@ BarWidget {
   }
 
   function applySettings() {
-    if (!cliamp) return
-    cliamp.defaultProvider = String(setting("defaultProvider", "ytmusic"))
-    cliamp.setBarLyricsEnabled(root.showBarLyrics)
-    cliamp.baseLyricsOffsetMs = root.lyricsOffsetMs
+    if (!player) return
+    player.defaultProvider = String(setting("defaultProvider", "ytmusic"))
+    player.setBarLyricsEnabled(root.showBarLyrics)
+    player.baseLyricsOffsetMs = root.lyricsOffsetMs
     injectPanel()
   }
 
@@ -149,16 +149,16 @@ BarWidget {
     panelLoader.item.bar = root.bar
     panelLoader.item.anchorItem = infoBox.visible ? infoBox : root
     panelLoader.item.hostWidget = root
-    panelLoader.item.cliamp = root.cliamp
+    panelLoader.item.player = root.player
     panelLoader.item.settings = root.settings
     panelLoader.item.preferredWidth = root.panelWidth
   }
 
   onBarChanged: injectPanel()
   onSettingsChanged: applySettings()
-  onCliampChanged: applySettings()
-  onShowBarLyricsChanged: if (cliamp) cliamp.setBarLyricsEnabled(showBarLyrics)
-  onLyricsOffsetMsChanged: if (cliamp) cliamp.baseLyricsOffsetMs = lyricsOffsetMs
+  onPlayerChanged: applySettings()
+  onShowBarLyricsChanged: if (player) player.setBarLyricsEnabled(showBarLyrics)
+  onLyricsOffsetMsChanged: if (player) player.baseLyricsOffsetMs = lyricsOffsetMs
   Component.onCompleted: applySettings()
 
   TextMetrics {
@@ -221,7 +221,7 @@ BarWidget {
       acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
       onClicked: function(mouse) {
         if (mouse.button === Qt.RightButton) root.togglePanel()
-        else if (mouse.button === Qt.MiddleButton) { if (root.cliamp) root.cliamp.next() }
+        else if (mouse.button === Qt.MiddleButton) { if (root.player) root.player.next() }
         else btn.clicked()
       }
       onEntered: root.showBarTooltip(btn.hint)
@@ -232,7 +232,7 @@ BarWidget {
   WheelHandler {
     acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
     onWheel: function(event) {
-      if (!root.cliamp) return
+      if (!root.player) return
       var step = 0
       if (event.pixelDelta && event.pixelDelta.y !== 0) {
         step = event.pixelDelta.y / 30
@@ -250,11 +250,11 @@ BarWidget {
       var action = root.scrollAction
       if (event.modifiers & Qt.ShiftModifier) action = "seek"
       else if (event.modifiers & Qt.ControlModifier) action = "track"
-      if (action === "seek") root.cliamp.seekBy(direction * 10)
+      if (action === "seek") root.player.seekBy(direction * 10)
       else if (action === "track") {
-        if (direction > 0) root.cliamp.previous()
-        else root.cliamp.next()
-      } else root.cliamp.adjustVolume(direction * root.volumeStep)
+        if (direction > 0) root.player.previous()
+        else root.player.next()
+      } else root.player.adjustVolume(direction * root.volumeStep)
     }
   }
 
@@ -339,7 +339,7 @@ BarWidget {
             acceptedButtons: Qt.RightButton | Qt.MiddleButton
             onClicked: function(mouse) {
               if (mouse.button === Qt.RightButton) root.togglePanel()
-              else if (mouse.button === Qt.MiddleButton && root.cliamp) root.cliamp.next()
+              else if (mouse.button === Qt.MiddleButton && root.player) root.player.next()
             }
           }
         }
@@ -391,7 +391,7 @@ BarWidget {
                 visible: root.showTransport
                 iconGlyph: "󰒮"
                 hint: strings.t("bar.previous")
-                onClicked: if (root.cliamp) root.cliamp.previous()
+                onClicked: if (root.player) root.player.previous()
               }
 
               BarIconButton {
@@ -401,12 +401,12 @@ BarWidget {
                 iconGlyph: root.glyph
                 hint: root.online ? (root.playing ? strings.t("now.pause") : strings.t("now.play")) : ""
                 onClicked: {
-                  if (!root.cliamp || !root.online) {
+                  if (!root.player || !root.online) {
                     root.togglePanel()
                     return
                   }
                   if (!root.showTransport && root.primaryClick === "panel") root.togglePanel()
-                  else root.cliamp.toggle()
+                  else root.player.toggle()
                 }
               }
 
@@ -416,7 +416,7 @@ BarWidget {
                 visible: root.showTransport
                 iconGlyph: "󰒭"
                 hint: strings.t("bar.next")
-                onClicked: if (root.cliamp) root.cliamp.next()
+                onClicked: if (root.player) root.player.next()
               }
             }
 
@@ -546,16 +546,16 @@ BarWidget {
             root.togglePanel()
             return
           }
-          if (!root.cliamp) {
+          if (!root.player) {
             root.open()
             return
           }
           if (mouse.button === Qt.MiddleButton) {
-            root.cliamp.next()
+            root.player.next()
             return
           }
           if (root.showTransport || root.primaryClick === "panel") root.togglePanel()
-          else root.cliamp.toggle()
+          else root.player.toggle()
         }
 
         onEntered: root.showBarTooltip("")
@@ -715,7 +715,7 @@ BarWidget {
         acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
         onClicked: function(mouse) {
           if (mouse.button === Qt.MiddleButton) {
-            if (root.cliamp) root.cliamp.next()
+            if (root.player) root.player.next()
             return
           }
           if (mouse.button === Qt.RightButton) {
@@ -802,24 +802,24 @@ BarWidget {
   }
 
   ShellIpc {
-    target: "dzk.cliamp"
+    target: "mplayer-dzk"
 
     function toggle(): void { root.togglePanel() }
     function open(): void { root.open() }
     function close(): void { root.close() }
     function show(): void { root.open() }
     function hide(): void { root.close() }
-    function playPause(): void { if (root.cliamp) root.cliamp.toggle() }
-    function play(): void { if (root.cliamp) root.cliamp.play() }
-    function pause(): void { if (root.cliamp) root.cliamp.pause() }
-    function next(): void { if (root.cliamp) root.cliamp.next() }
-    function previous(): void { if (root.cliamp) root.cliamp.previous() }
-    function volumeUp(): void { if (root.cliamp) root.cliamp.adjustVolume(root.volumeStep) }
-    function volumeDown(): void { if (root.cliamp) root.cliamp.adjustVolume(-root.volumeStep) }
+    function playPause(): void { if (root.player) root.player.toggle() }
+    function play(): void { if (root.player) root.player.play() }
+    function pause(): void { if (root.player) root.player.pause() }
+    function next(): void { if (root.player) root.player.next() }
+    function previous(): void { if (root.player) root.player.previous() }
+    function volumeUp(): void { if (root.player) root.player.adjustVolume(root.volumeStep) }
+    function volumeDown(): void { if (root.player) root.player.adjustVolume(-root.volumeStep) }
     function search(): void {
       if (panelLoader.item && panelLoader.item.openSearch) panelLoader.item.openSearch()
       else root.open()
     }
-    function status(): string { return root.cliamp ? root.cliamp.statusJson() : "{}" }
+    function status(): string { return root.player ? root.player.statusJson() : "{}" }
   }
 }

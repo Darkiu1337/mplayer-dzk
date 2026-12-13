@@ -1,9 +1,8 @@
 import QtQuick
 import qs.Commons
 
-// A calm four-bar equalizer for the bar. It is intentionally procedural: the
-// real spectrum costs a cliamp process, so the audio-reactive version lives in
-// the panel where it is only alive while visible.
+// A calm four-bar equalizer for the bar. Kept lightweight and procedural so
+// it stays zero-cost while music plays.
 Item {
   id: root
 

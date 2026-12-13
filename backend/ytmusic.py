@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import threading
 import time
-import tomllib
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -94,59 +93,6 @@ class YTMusicClient:
 
         self._pl_cache_path = cache_dir() / "ytmusic_cache.json"
         self._pl_lock = threading.Lock()
-        self._maybe_import_cliamp_cache()
-
-    def _maybe_import_cliamp_cache(self) -> None:
-        if self._pl_cache_path.exists():
-            return
-        src = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "cliamp" / "ytmusic_cache.json"
-        if not src.exists():
-            return
-        try:
-            raw = json.loads(src.read_text("utf-8"))
-            playlists = []
-            for p in raw.get("playlists") or []:
-                pid = str(p.get("id") or "")
-                if not pid:
-                    continue
-                playlists.append(
-                    {
-                        "id": pid,
-                        "name": str(p.get("name") or pid),
-                        "provider": "ytmusic",
-                        "track_count": int(p.get("track_count") or 0),
-                    }
-                )
-            tracks_out: dict[str, Any] = {}
-            for pid, entry in (raw.get("tracks") or {}).items():
-                items = []
-                for it in (entry.get("items") if isinstance(entry, dict) else []) or []:
-                    path = str(it.get("Path") or it.get("path") or "")
-                    title = str(it.get("Title") or it.get("title") or "")
-                    if not path or not title:
-                        continue
-                    vid = extract_video_id(path)
-                    items.append(
-                        {
-                            "title": title,
-                            "artist": str(it.get("Artist") or it.get("artist") or ""),
-                            "album": str(it.get("Album") or it.get("album") or ""),
-                            "path": path,
-                            "album_art_url": str(it.get("AlbumArtURL") or it.get("album_art_url") or "")
-                            or _best_thumb(None, vid),
-                            "duration_secs": int(it.get("DurationSecs") or it.get("duration_secs") or 0),
-                            "stream": True,
-                            "provider_meta": {"provider": "ytmusic"},
-                        }
-                    )
-                if items:
-                    tracks_out[str(pid)] = {"at": time.time(), "items": items}
-            if playlists or tracks_out:
-                self._save_pl_cache(
-                    {"playlists": playlists, "playlists_at": time.time(), "tracks": tracks_out}
-                )
-        except Exception:
-            pass
 
     # ------------------------------------------------------------------ OAuth
 
@@ -161,28 +107,6 @@ class YTMusicClient:
                 self._client_id = str(data.get("client_id") or "")
                 self._client_secret = str(data.get("client_secret") or "")
                 self._refresh_token = str(data.get("refresh_token") or "")
-                if self._client_id and self._client_secret and self._refresh_token:
-                    return
-            except Exception:
-                pass
-
-        # One-time seamless migration if the user previously authenticated cliamp.
-        cliamp_dir = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "cliamp"
-        cfg_p = cliamp_dir / "config.toml"
-        cred_p = cliamp_dir / "ytmusic_credentials.json"
-        if cfg_p.exists() and cred_p.exists():
-            try:
-                cfg = tomllib.loads(cfg_p.read_text("utf-8"))
-                ytm = cfg.get("ytmusic") or {}
-                cred = json.loads(cred_p.read_text("utf-8"))
-                cid = str(ytm.get("client_id") or "")
-                csec = str(ytm.get("client_secret") or "")
-                rtok = str(cred.get("refresh_token") or "")
-                if cid and csec and rtok:
-                    self._client_id = cid
-                    self._client_secret = csec
-                    self._refresh_token = rtok
-                    self._save_oauth()
             except Exception:
                 pass
 

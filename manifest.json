@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "id": "dzk.cliamp",
-  "name": "cliamp",
+  "id": "mplayer-dzk",
+  "name": "mplayer-dzk",
   "version": "1.0.0",
   "author": "dzk",
   "license": "MIT",
@@ -15,8 +15,8 @@
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
-    "displayName": "cliamp",
-    "description": "Control cliamp from the bar and browse your music without a terminal.",
+    "displayName": "mplayer-dzk",
+    "description": "Standalone music player bar widget and panel for YouTube Music with live word-synced lyrics.",
     "category": "Media",
     "allowMultiple": false,
     "defaultSection": "left",
@@ -116,7 +116,7 @@
         "key": "hideWhenIdle",
         "type": "boolean",
         "label": "Hide when idle",
-        "description": "Remove the widget from the bar while cliamp is not running.",
+        "description": "Remove the widget from the bar while the player backend is not running.",
         "defaultValue": false
       },
       {

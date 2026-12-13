@@ -6,7 +6,7 @@ import "Model.js" as Model
 
 // Standalone music service backed by the bundled Python + lazy-mpv daemon.
 // Communicates over a single persistent stdio JSON-RPC pipe (zero subprocess
-// spawning on clicks/scrolls, zero external cliamp or systemd dependency).
+// spawning on clicks/scrolls, zero external daemon or systemd dependency).
 Item {
   id: root
 
@@ -1017,7 +1017,7 @@ Item {
   Process {
     id: lyricsOffsetLoadProc
     running: false
-    command: ["sh", "-c", "cat \"$HOME/.cache/omarchy-music/lyrics_offset\" 2>/dev/null || cat \"$HOME/.cache/cliamp/lyrics_offset\" 2>/dev/null || true"]
+    command: ["sh", "-c", "cat \"$HOME/.cache/omarchy-music/lyrics_offset\" 2>/dev/null || true"]
     stdout: StdioCollector { id: lyricsOffsetOut }
     onExited: function(code) {
       var raw = String(lyricsOffsetOut.text || "").trim()
