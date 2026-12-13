@@ -143,7 +143,20 @@ def parse_lrc(raw: str) -> list[dict[str, Any]]:
     return lines
 
 
-def _fetch_lyricsplus(clean_artist: str, clean_title: str, duration: float) -> tuple[list[dict[str, Any]], float]:
+def _has_synced_timestamps(lines: list[dict[str, Any]]) -> bool:
+    return any(float(l.get("start") or 0) > 0 for l in lines)
+
+
+def _version_tags_conflict(raw_title: str, candidate_title: str) -> bool:
+    """Reject remix/live/acoustic/slowed/etc. mismatches between track and lyrics candidate."""
+    want = extract_version_tags(raw_title) - {"video", "radio edit"}
+    got = extract_version_tags(candidate_title) - {"video", "radio edit"}
+    return want != got
+
+
+def _fetch_lyricsplus(
+    raw_title: str, clean_artist: str, clean_title: str, duration: float
+) -> tuple[list[dict[str, Any]], float]:
     if not clean_title:
         return [], 0.0
     params: dict[str, Any] = {
@@ -166,11 +179,16 @@ def _fetch_lyricsplus(clean_artist: str, clean_title: str, duration: float) -> t
         return [], 0.0
 
     meta = payload.get("metadata") or {}
-    if meta.get("title") and not tokens_overlap(clean_title, str(meta["title"])):
-        return [], 0.0
+    meta_title = str(meta.get("title") or "")
+    if meta_title:
+        if not tokens_overlap(clean_title, meta_title):
+            return [], 0.0
+        if _version_tags_conflict(raw_title, meta_title):
+            return [], 0.0
     if clean_artist and meta.get("artist") and not tokens_overlap(clean_artist, str(meta["artist"])):
         return [], 0.0
 
+    lp_type = str(payload.get("type") or "").lower()
     lines: list[dict[str, Any]] = []
     for entry in raw_lyrics:
         text = str(entry.get("text") or "").strip()
@@ -199,6 +217,11 @@ def _fetch_lyricsplus(clean_artist: str, clean_title: str, duration: float) -> t
             if words:
                 item["words"] = words
         lines.append(item)
+
+    if lp_type in ("none", "static") or not _has_synced_timestamps(lines):
+        # Return unsynced lines with master_dur = -1 sentinel so caller only uses
+        # them if LRCLIB and NetEase have no synced lyrics either.
+        return lines, -1.0
 
     master_dur = parse_total_duration(str(meta.get("totalDuration") or ""))
     return lines, master_dur
@@ -521,8 +544,13 @@ class LyricsEngine:
         want_tags = extract_version_tags(raw_title)
         tempo_altered = bool(want_tags & {"slowed", "sped up", "nightcore"})
 
+        plain_fallback: list[dict[str, Any]] = []
+
         # 1. LyricsPlus (Apple Music / Musixmatch word-synced)
-        lp_lines, master_dur = _fetch_lyricsplus(clean_artist, clean_title, duration)
+        lp_lines, master_dur = _fetch_lyricsplus(raw_title, clean_artist, clean_title, duration)
+        if lp_lines and master_dur < 0:
+            plain_fallback = lp_lines
+            lp_lines = []
         if lp_lines:
             dur_diff = abs(duration - master_dur) if (duration > 0 and master_dur > 0) else 0.0
             if tempo_altered and dur_diff >= 4.0:
@@ -562,12 +590,18 @@ class LyricsEngine:
             if lp_lines:
                 return lp_lines
 
-        # 2. LRCLIB fallback
+        # 2. LRCLIB fallback (prefer synced over any plain fallback)
         lrc_results = _search_lrclib(query)
         if lrc_results:
             picked = _select_best_lrclib(lrc_results, raw_title, clean_artist, clean_title, duration)
             if picked:
-                return picked
+                if _has_synced_timestamps(picked):
+                    return picked
+                if not plain_fallback:
+                    plain_fallback = picked
 
         # 3. NetEase fallback
-        return _fetch_netease(query)
+        ncm = _fetch_netease(query)
+        if ncm and _has_synced_timestamps(ncm):
+            return ncm
+        return ncm or plain_fallback
