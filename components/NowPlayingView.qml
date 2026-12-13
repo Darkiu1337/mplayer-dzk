@@ -28,8 +28,8 @@ Item {
   readonly property string volumeGlyph: {
     if (!service) return "󰕾"
     if (muted) return "󰖁"
-    if (service.volumeDb <= -26) return "󰕿"
-    if (service.volumeDb <= -10) return "󰖀"
+    if (service.volume <= 33) return "󰕿"
+    if (service.volume <= 66) return "󰖀"
     return "󰕾"
   }
 
@@ -47,8 +47,8 @@ Item {
 
   function moveCursor(dx, dy) {
     if (!service || !online) return
-    if (dy < 0) service.adjustVolume(1)
-    else if (dy > 0) service.adjustVolume(-1)
+    if (dy < 0) service.adjustVolume(3)
+    else if (dy > 0) service.adjustVolume(-3)
     else if (dx < 0) service.seekBy(-10)
     else if (dx > 0) service.seekBy(10)
   }
@@ -78,11 +78,9 @@ Item {
     if (service) service.cycleDevice()
   }
 
-  function dbLabel(value) {
-    var number = Number(value) || 0
-    var text = Commons.I18n.formatNumber(number, 0)
-    if (number > 0) text = "+" + text
-    return text + " dB"
+  function volumeLabel(value) {
+    var number = Math.round(Model.clamp(Number(value), 0, 100))
+    return Commons.I18n.formatNumber(number, 0) + "%"
   }
 
   function scrollLyricsToActive(immediate) {
@@ -496,7 +494,7 @@ Item {
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
           textFormat: Text.PlainText
-          text: root.dbLabel(root.service ? root.service.volumeDb : 0)
+          text: root.volumeLabel(root.service ? root.service.volume : 75)
           color: Qt.darker(root.foreground, 1.25)
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
@@ -532,10 +530,10 @@ Item {
           anchors.right: parent.right
           anchors.rightMargin: Style.space(12)
           anchors.verticalCenter: parent.verticalCenter
-          minimum: root.service ? root.service.volumeMin : -50
-          maximum: root.service ? root.service.volumeMax : 6
+          minimum: root.service ? root.service.volumeMin : 0
+          maximum: root.service ? root.service.volumeMax : 100
           step: 1
-          value: root.service ? root.service.volumeDb : 0
+          value: root.service ? root.service.volume : 75
           onMoved: function(value) { if (root.service) root.service.setVolume(value) }
           onReleased: function(value) { if (root.service) { root.service.setVolume(value); root.service.flushVolume() } }
         }

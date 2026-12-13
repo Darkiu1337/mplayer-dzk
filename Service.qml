@@ -46,9 +46,9 @@ Item {
   property real position: 0
   property real duration: 0
   property bool seekable: false
-  property real volumeDb: 0
-  property real volumeMin: -50
-  property real volumeMax: 6
+  property real volume: 75
+  property real volumeMin: 0
+  property real volumeMax: 100
   property int index: -1
   property int total: 0
   property bool shuffle: false
@@ -66,7 +66,7 @@ Item {
 
   readonly property bool playing: playbackState === "playing"
   readonly property bool audioBuffering: buffering || _seekPending
-  readonly property bool muted: volumeDb <= volumeMin + 0.1
+  readonly property bool muted: volume <= volumeMin + 0.1
   readonly property string title: Model.trackTitle(track)
   readonly property string artist: Model.trackArtist(track)
   readonly property string album: Model.trackAlbum(track)
@@ -220,7 +220,7 @@ Item {
   property var sinkMap: ({})
   property bool devicesLoading: false
   property bool _cycleDeviceAfterLoad: false
-  property real _preMuteVolumeDb: 0
+  property real _preMuteVolume: 75
   property var eqPresets: [
     "Flat", "Rock", "Pop", "Jazz", "Classical", "Bass Boost",
     "Treble Boost", "Vocal", "Electronic", "Acoustic", "Hip-Hop",
@@ -373,7 +373,7 @@ Item {
 
     index = data.index !== undefined ? Number(data.index) : (data.track ? 0 : -1)
     total = Number(data.total || 0)
-    if (!_volumeDirty) volumeDb = data.volume !== undefined ? Number(data.volume) : 0
+    if (!_volumeDirty) volume = data.volume !== undefined ? Model.clamp(Number(data.volume), volumeMin, volumeMax) : 75
     shuffle = !!data.shuffle
     repeat = String(data.repeat || "Off")
     mono = !!data.mono
@@ -515,32 +515,33 @@ Item {
     position = Math.max(0, Number(seconds) || 0)
   }
 
-  property real _volumeTarget: 0
+  property real _volumeTarget: 75
   property bool _volumeDirty: false
 
   function adjustVolume(delta) {
-    _volumeTarget = Model.clamp(volumeDb + Number(delta || 0), volumeMin, volumeMax)
-    volumeDb = _volumeTarget
+    _volumeTarget = Math.round(Model.clamp(volume + Number(delta || 0), volumeMin, volumeMax))
+    if (_volumeTarget > volumeMin + 0.1) _preMuteVolume = _volumeTarget
+    volume = _volumeTarget
     _volumeDirty = true
     volumeDebounce.restart()
-    flashBadge(strings.t("badge.volume").arg(Model.formatDb(volumeDb)))
+    flashBadge(strings.t("badge.volume").arg(Model.formatVolume(volume)))
   }
 
   function setVolume(value) {
-    _volumeTarget = Model.clamp(Number(value) || 0, volumeMin, volumeMax)
-    if (_volumeTarget > volumeMin + 0.1) _preMuteVolumeDb = _volumeTarget
-    volumeDb = _volumeTarget
+    _volumeTarget = Math.round(Model.clamp(Number(value) || 0, volumeMin, volumeMax))
+    if (_volumeTarget > volumeMin + 0.1) _preMuteVolume = _volumeTarget
+    volume = _volumeTarget
     _volumeDirty = true
     volumeDebounce.restart()
   }
 
   function toggleMute() {
     if (muted) {
-      var restore = _preMuteVolumeDb > volumeMin + 0.5 ? _preMuteVolumeDb : 0
+      var restore = _preMuteVolume > volumeMin + 0.5 ? _preMuteVolume : 75
       setVolume(restore)
       flushVolume()
     } else {
-      _preMuteVolumeDb = volumeDb
+      _preMuteVolume = volume
       setVolume(volumeMin)
       flushVolume()
     }
@@ -549,12 +550,12 @@ Item {
   function flushVolume() {
     if (!_volumeDirty) return
     _volumeDirty = false
-    fire("volume", { value: Model.clamp(volumeDb, volumeMin, volumeMax) })
+    fire("volume", { value: Model.clamp(volume, volumeMin, volumeMax) })
   }
 
   Timer {
     id: volumeDebounce
-    interval: 40
+    interval: 25
     repeat: false
     onTriggered: root.flushVolume()
   }
@@ -1323,7 +1324,7 @@ Item {
       album: album,
       position: position,
       duration: duration,
-      volume: volumeDb,
+      volume: volume,
       index: index,
       total: total,
       shuffle: shuffle,

@@ -55,7 +55,7 @@ BarWidget {
   readonly property bool hideWhenIdle: setting("hideWhenIdle", false) === true
   readonly property string primaryClick: setting("primaryClick", "playPause")
   readonly property string scrollAction: setting("scrollAction", "volume")
-  readonly property int volumeStep: Math.max(1, Number(setting("volumeStepDb", 1)))
+  readonly property int volumeStep: Math.max(1, Number(setting("volumeStep", 3)))
   readonly property int panelWidth: Math.max(360, Number(setting("panelWidth", 480)))
 
   readonly property color foreground: bar ? bar.barForeground : Commons.Color.foreground
@@ -124,7 +124,7 @@ BarWidget {
       var line = state
       if (root.player && root.player.live) line += "  " + strings.t("now.live")
       else if (root.duration > 0) line += "  " + Model.formatTime(root.position) + " / " + Model.formatTime(root.duration)
-      if (root.player) line += "  ·  " + Model.formatDb(root.player.volumeDb)
+      if (root.player) line += "  ·  " + Model.formatVolume(root.player.volume)
       parts.push(line)
     } else {
       parts.push(strings.t("bar.offline"))

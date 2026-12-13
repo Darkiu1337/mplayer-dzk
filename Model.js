@@ -23,10 +23,13 @@ function formatTime(value) {
   return minutes + ":" + pad2(seconds)
 }
 
+function formatVolume(value) {
+  var pct = Math.round(clamp(Number(value), 0, 100))
+  return pct + "%"
+}
+
 function formatDb(value) {
-  var db = Math.round(Number(value) || 0)
-  if (db > 0) return "+" + db + " dB"
-  return db + " dB"
+  return formatVolume(value)
 }
 
 function basename(path) {

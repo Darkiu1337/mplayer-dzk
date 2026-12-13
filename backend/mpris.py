@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import threading
 from typing import Any, Callable
 
@@ -23,17 +22,12 @@ IFACE_PLAYER = "org.mpris.MediaPlayer2.Player"
 IFACE_PROPS = "org.freedesktop.DBus.Properties"
 
 
-def _db_to_mpris_vol(db: float) -> float:
-    if db <= -49.5:
-        return 0.0
-    return max(0.0, min(2.0, round(10.0 ** (db / 20.0), 4)))
+def _pct_to_mpris_vol(pct: float) -> float:
+    return max(0.0, min(1.0, round(float(pct) / 100.0, 4)))
 
 
-def _mpris_vol_to_db(vol: float) -> float:
-    v = float(vol)
-    if v <= 0.0035:
-        return -50.0
-    return max(-50.0, min(6.0, round(20.0 * math.log10(v), 2)))
+def _mpris_vol_to_pct(vol: float) -> float:
+    return round(max(0.0, min(1.0, float(vol))) * 100.0, 1)
 
 
 class MprisBridge:
@@ -129,7 +123,7 @@ if _HAS_DBUS:
                 "Rate": dbus.Double(float(snap.get("speed") or 1.0)),
                 "Shuffle": dbus.Boolean(bool(snap.get("shuffle"))),
                 "Metadata": dbus.Dictionary(meta, signature="sv"),
-                "Volume": dbus.Double(_db_to_mpris_vol(float(snap.get("volume") or 0.0))),
+                "Volume": dbus.Double(_pct_to_mpris_vol(float(snap.get("volume") if snap.get("volume") is not None else 75.0))),
                 "Position": dbus.Int64(pos_us),
                 "MinimumRate": dbus.Double(0.25),
                 "MaximumRate": dbus.Double(2.0),
@@ -168,7 +162,7 @@ if _HAS_DBUS:
                     "Shuffle": bool(snap.get("shuffle")),
                     "LoopStatus": str(props["LoopStatus"]),
                     "Rate": float(snap.get("speed") or 1.0),
-                    "Volume": round(_db_to_mpris_vol(float(snap.get("volume") or 0.0)), 3),
+                    "Volume": round(_pct_to_mpris_vol(float(snap.get("volume") if snap.get("volume") is not None else 75.0)), 3),
                 }
                 changed: dict[str, Any] = {}
                 for k, v in sig.items():
@@ -216,8 +210,8 @@ if _HAS_DBUS:
         def Set(self, iface: str, prop: str, value: Any) -> None:
             if iface != IFACE_PLAYER:
                 return
-            if prop == "Volume" and "set_volume_db" in self._bridge._callbacks:
-                self._bridge._callbacks["set_volume_db"](_mpris_vol_to_db(float(value)))
+            if prop == "Volume" and "set_volume" in self._bridge._callbacks:
+                self._bridge._callbacks["set_volume"](_mpris_vol_to_pct(float(value)))
             elif prop == "Rate" and "set_speed" in self._bridge._callbacks:
                 self._bridge._callbacks["set_speed"](float(value))
 

@@ -24,7 +24,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lyrics import LyricsEngine
-from mpv_client import EQ_PRESETS, MpvClient
+from mpv_client import EQ_PRESETS, MpvClient, legacy_db_to_percent
 from mpris import MprisBridge
 from net import config_dir, install_ipv4_preference, runtime_dir
 from stream_proxy import StreamProxy
@@ -93,7 +93,7 @@ class MusicDaemon:
                 "seek": self._mpris_seek_rel,
                 "seek_abs": self._mpris_seek_abs,
                 "get_position": self._mpv.current_position,
-                "set_volume_db": self._mpris_set_volume_db,
+                "set_volume": self._mpris_set_volume,
                 "set_speed": self._mpris_set_speed,
             }
         )
@@ -106,8 +106,8 @@ class MusicDaemon:
         self._mpv.seek_absolute(target)
         self._mpris.emit_seeked(target)
 
-    def _mpris_set_volume_db(self, db: float) -> None:
-        self._mpv.set_volume_db(db)
+    def _mpris_set_volume(self, pct: float) -> None:
+        self._mpv.set_volume(pct)
         self._save_state_async()
 
     def _mpris_set_speed(self, speed: float) -> None:
@@ -169,7 +169,10 @@ class MusicDaemon:
             if self._state_path().exists():
                 st = json.loads(self._state_path().read_text("utf-8"))
                 if isinstance(st, dict):
-                    self._mpv.volume_db = float(st.get("volume_db", 0.0))
+                    if "volume" in st:
+                        self._mpv.volume = round(max(0.0, min(100.0, float(st["volume"]))), 1)
+                    elif "volume_db" in st:
+                        self._mpv.volume = legacy_db_to_percent(float(st["volume_db"]))
                     self._mpv.speed = float(st.get("speed", 1.0))
                     eq = str(st.get("eq_preset") or "Flat")
                     self._mpv.eq_preset = eq if eq in EQ_PRESETS else "Flat"
@@ -198,7 +201,7 @@ class MusicDaemon:
             with self._state_lock:
                 self._state_save_pending = False
                 payload = {
-                    "volume_db": self._mpv.volume_db,
+                    "volume": self._mpv.volume,
                     "speed": self._mpv.speed,
                     "eq_preset": self._mpv.eq_preset,
                     "mono": self._mpv.mono,
@@ -273,7 +276,7 @@ class MusicDaemon:
                 "position": round(pos, 3),
                 "duration": round(dur, 3),
                 "seekable": bool(self._mpv.seekable or (track and dur > 0)),
-                "volume": round(self._mpv.volume_db, 2),
+                "volume": round(self._mpv.volume, 1),
                 "playlist": self._playlist_name,
                 "index": self._index,
                 "total": len(self._queue),
@@ -621,9 +624,9 @@ class MusicDaemon:
             self._mpris.emit_seeked(target)
             return {"ok": True}
         if op == "volume":
-            self._mpv.set_volume_db(float(p.get("value") or 0))
+            self._mpv.set_volume(float(p.get("value") if p.get("value") is not None else 75.0))
             self._save_state_async()
-            return {"ok": True, "volume": self._mpv.volume_db}
+            return {"ok": True, "volume": self._mpv.volume}
         if op == "speed":
             self._mpv.set_speed(float(p.get("value") or 1))
             self._save_state_async()

@@ -40,21 +40,37 @@ EQ_PRESETS: dict[str, list[float]] = {
 }
 
 
-def db_to_mpv_volume(db: float) -> float:
-    """Convert dB (-50..+6) to mpv linear percentage (0..200). 0 dB = 100%, +6 dB ≈ 199.5%."""
-    if db <= -49.5:
+def percent_to_mpv_volume(pct: float) -> float:
+    """Convert UI volume percentage (0..100) to mpv's volume property (0..100).
+
+    mpv applies a cubic gain curve internally: amplitude = (mpv_vol / 100)^3.
+    Mapping mpv_vol = 100 * (pct / 100)^(2/3) yields a balanced quadratic
+    perceptual curve (amplitude = (pct / 100)^2):
+      100% ->   0.0 dB (unity)
+       75% ->  -5.0 dB (normal listening)
+       50% -> -12.0 dB (half perceived loudness)
+       25% -> -24.1 dB (quiet background)
+       10% -> -40.0 dB (whisper quiet, still audible)
+        0% ->  muted
+    """
+    p = max(0.0, min(100.0, float(pct)))
+    if p <= 0.1:
         return 0.0
-    pct = (10.0 ** (db / 20.0)) * 100.0
-    return max(0.0, min(200.0, round(pct, 2)))
+    if p >= 100.0:
+        return 100.0
+    return round(100.0 * ((p / 100.0) ** (2.0 / 3.0)), 2)
 
 
-def mpv_volume_to_db(pct: float) -> float:
-    """Inverse of db_to_mpv_volume for MPRIS volume setters."""
-    import math
-
-    if pct <= 0.35:
-        return -50.0
-    return max(-50.0, min(6.0, round(20.0 * math.log10(pct / 100.0), 2)))
+def legacy_db_to_percent(db: float) -> float:
+    """Migrate old -50..+6 dB persisted values cleanly into 0..100%."""
+    d = float(db)
+    if d <= -49.5:
+        return 0.0
+    if d >= 0.0:
+        return 100.0
+    # Old db_to_mpv_volume produced (10^(d/20))^3 = 10^(3d/20); map to gentle 0..100%.
+    pct = 100.0 * (10.0 ** (d / 20.0))
+    return round(max(5.0, min(100.0, pct)), 1)
 
 
 def _eq_af_string(preset: str, mono: bool) -> str:
@@ -126,7 +142,7 @@ class MpvClient:
         self.seeking: bool = False
         self.core_idle: bool = True
         self.idle_active: bool = True
-        self.volume_db: float = 0.0
+        self.volume: float = 75.0  # 0..100% perceptual slider scale
         self.speed: float = 1.0
         self.eq_preset: str = "Flat"
         self.mono: bool = False
@@ -227,8 +243,8 @@ class MpvClient:
                 "--demuxer-max-bytes=32MiB",
                 "--demuxer-max-back-bytes=16MiB",
                 "--network-timeout=15",
-                "--volume-max=200",
-                f"--volume={db_to_mpv_volume(self.volume_db)}",
+                "--volume-max=100",
+                f"--volume={percent_to_mpv_volume(self.volume)}",
                 f"--speed={self.speed}",
                 f"--input-ipc-server={self._sock_path}",
             ]
@@ -655,12 +671,12 @@ class MpvClient:
         self._send_async(["seek", t, "absolute+exact"])
         self._on_state_change()
 
-    def set_volume_db(self, db: float) -> None:
-        db = max(-50.0, min(6.0, float(db)))
+    def set_volume(self, pct: float) -> None:
+        p = round(max(0.0, min(100.0, float(pct))), 1)
         with self._lock:
-            self.volume_db = db
+            self.volume = p
         if self.is_running():
-            self._send_async(["set_property", "volume", db_to_mpv_volume(db)])
+            self._send_async(["set_property", "volume", percent_to_mpv_volume(p)])
         self._on_state_change()
 
     def set_speed(self, speed: float) -> None:

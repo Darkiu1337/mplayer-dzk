@@ -33,7 +33,7 @@
       "hideWhenIdle": false,
       "primaryClick": "playPause",
       "scrollAction": "volume",
-      "volumeStepDb": 1,
+      "volumeStep": 3,
       "defaultProvider": "ytmusic",
       "panelWidth": 480,
       "showAlbumArt": true
@@ -136,14 +136,14 @@
         "defaultValue": "volume"
       },
       {
-        "key": "volumeStepDb",
+        "key": "volumeStep",
         "type": "integer",
-        "label": "Volume step (dB)",
+        "label": "Volume step (%)",
         "description": "How much one scroll notch changes the volume.",
         "min": 1,
-        "max": 6,
+        "max": 10,
         "step": 1,
-        "defaultValue": 1
+        "defaultValue": 3
       },
       {
         "key": "defaultProvider",
