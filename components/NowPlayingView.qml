@@ -305,14 +305,6 @@ Item {
       }
     }
 
-    Spectrum {
-      width: parent.width
-      visible: root.online && root.playing && !Style.reduceMotion
-      bands: root.service ? root.service.bands : []
-      color: root.accent
-      active: visible
-    }
-
     // ---------------------------------------------------------------- progress
     Column {
       width: parent.width

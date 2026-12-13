@@ -26,8 +26,6 @@ TUI: the player runs as a headless daemon and this plugin is its interface.
   a result or sends it to up next. A URL pasted in the field plays directly.
 - **Browse.** Provider playlists, artists, albums and recently played, with a
   **Play all** action for playlists and albums.
-- **Real spectrum.** The panel draws cliamp's actual audio bands while the
-  Now Playing view is visible and music is playing.
 - **Event driven.** State comes from cliamp's V2 IPC event stream; there is no
   2-second polling loop. MPRIS is used only as a cheap presence signal.
 - **Offline state.** If cliamp is not running, the panel offers to start the

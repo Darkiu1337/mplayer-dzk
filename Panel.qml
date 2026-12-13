@@ -32,7 +32,6 @@ Panel {
 
   function syncVisibility() {
     if (!service) return
-    service.setSpectrumVisible(root.opened && root.tab === 0)
     service.setQueueVisible(root.opened && root.tab === 1)
   }
 
@@ -89,7 +88,6 @@ Panel {
   }
   Component.onDestruction: {
     if (service) {
-      service.setSpectrumVisible(false)
       service.setQueueVisible(false)
     }
   }

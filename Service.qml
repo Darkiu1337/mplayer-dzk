@@ -210,11 +210,6 @@ Item {
     "R&B", "Loudness", "Late Night", "Podcast", "Small Speakers"
   ]
 
-  // ---------------------------------------------------------------- spectrum
-
-  property var bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-  property bool spectrumVisible: false
-
   // -------------------------------------------------------------------- sleep
 
   property int sleepMinutes: 0
@@ -370,7 +365,6 @@ Item {
         requestLyrics()
       }
     }
-    if (oldState !== playbackState) syncSpectrum()
   }
 
   // ----------------------------------------------------------- event process
@@ -1493,51 +1487,6 @@ Item {
         root._cycleDeviceAfterLoad = false
       }
     }
-  }
-
-  // ---------------------------------------------------------------- spectrum
-
-  function setSpectrumVisible(value) {
-    spectrumVisible = !!value
-    syncSpectrum()
-  }
-
-  function syncSpectrum() {
-    var wanted = spectrumVisible && playing && connected && !Commons.Style.reduceMotion
-    if (spectrum.running === wanted) return
-    spectrum.running = wanted
-  }
-
-  Process {
-    id: spectrum
-    running: false
-    command: ["cliamp", "visstream", "--fps", "15"]
-    stdout: SplitParser {
-      onRead: function(line) {
-        var frame = null
-        try { frame = JSON.parse(line) } catch (e) { return }
-        if (!frame || !frame.bands) return
-        var raw = frame.bands
-        var out = []
-        for (var i = 0; i < 10; i++) {
-          var target = Model.clamp(Number(raw[i] || 0), 0, 1)
-          var previous = Number(root.bands[i] || 0)
-          var factor = target > previous ? 0.68 : 0.22
-          out.push(previous + (target - previous) * factor)
-        }
-        root.bands = out
-      }
-    }
-    onExited: function(code) {
-      if (root.spectrumVisible && root.playing && root.connected) spectrumRetry.restart()
-    }
-  }
-
-  Timer {
-    id: spectrumRetry
-    interval: 1500
-    repeat: false
-    onTriggered: root.syncSpectrum()
   }
 
   // ------------------------------------------------------------------ timers
