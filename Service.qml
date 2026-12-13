@@ -79,7 +79,53 @@ Item {
 
   property real _posBase: 0
   property double _posAt: 0
+  property real _slewRate: 1.0
+  property double _slewEndAt: 0
   property bool scrubbing: false
+
+  function exactPosition(nowMs) {
+    if (!playing || scrubbing || audioBuffering) return position
+    var t = nowMs !== undefined ? nowMs : Date.now()
+    var pos = _posBase
+    if (_slewEndAt > _posAt) {
+      var tSlew = Math.max(0, Math.min(t, _slewEndAt) - _posAt) / 1000.0
+      var tNorm = Math.max(0, t - _slewEndAt) / 1000.0
+      pos = _posBase + (tSlew * _slewRate + tNorm) * speed
+    } else {
+      pos = _posBase + Math.max(0, (t - _posAt) / 1000.0) * speed
+    }
+    if (duration > 0) pos = Math.min(duration, pos)
+    return Math.max(0, pos)
+  }
+
+  function syncPosition(serverPos, hard) {
+    var now = Date.now()
+    var target = Math.max(0, Number(serverPos) || 0)
+    if (duration > 0) target = Math.min(duration, target)
+    var cur = exactPosition(now)
+
+    if (hard || !playing || audioBuffering || Math.abs(target - cur) > 0.35) {
+      _posBase = target
+      _posAt = now
+      _slewRate = 1.0
+      _slewEndAt = 0
+      position = target
+      return
+    }
+
+    var drift = target - cur
+    if (Math.abs(drift) < 0.015) return
+
+    // Rate-based PLL slew: smoothly converge toward mpv's audio clock while
+    // staying strictly monotonic (never jumping backwards during playback).
+    var rateDelta = drift > 0 ? 0.16 : -0.14
+    var effSpeed = Math.max(0.25, speed)
+    var slewSec = Math.min(1.5, Math.abs(drift) / (Math.abs(rateDelta) * effSpeed))
+    _posBase = cur
+    _posAt = now
+    _slewRate = 1.0 + rateDelta
+    _slewEndAt = now + slewSec * 1000.0
+  }
 
   property string badge: ""
   property string toast: ""
@@ -131,6 +177,7 @@ Item {
   property real trackLyricsNudgeSec: 0
   property int _lyricsToken: 0
   property string _lyricsTrackPath: ""
+  property bool _lyricsFetchedZeroDur: false
   property var _lyricsCache: ({})
   property var _lyricsCacheOrder: []
 
@@ -138,13 +185,7 @@ Item {
 
   readonly property int activeLyricIndex: {
     if (!lyricsSynced || !lyrics || lyrics.length === 0) return -1
-    var pos = position + effectiveLyricsOffsetSec
-    var at = -1
-    for (var j = 0; j < lyrics.length; j++) {
-      if (Number(lyrics[j].start || 0) <= pos) at = j
-      else break
-    }
-    return at
+    return Model.findActiveLyricIndex(lyrics, position + effectiveLyricsOffsetSec)
   }
 
   readonly property string currentLyric: {
@@ -261,6 +302,13 @@ Item {
     try { msg = JSON.parse(line) } catch (e) { return }
     if (!msg) return
 
+    if (msg.event === "runtime.position" && msg.data) {
+      if (!scrubbing && !_seekPending && msg.data.position !== undefined && msg.data.position !== null) {
+        syncPosition(Number(msg.data.position), !!msg.data.hard)
+      }
+      return
+    }
+
     if (msg.event === "runtime.state" && msg.data) {
       var wasConnected = connected
       connected = true
@@ -289,6 +337,7 @@ Item {
     var oldState = playbackState
     var wasBuffering = buffering
 
+    var oldDuration = duration
     snapshot = data
     playbackState = String(data.state || "stopped")
     buffering = !!data.buffering
@@ -303,26 +352,22 @@ Item {
     if (_seekPending) {
       var posArrived = data.position !== undefined && data.position !== null
       var nearTarget = posArrived && Math.abs(Number(data.position) - _seekTarget) <= 3.0
-      if (buffering || trackChanged || playbackState !== "playing" || nearTarget || (wasBuffering && !buffering)) {
+      if (trackChanged || playbackState !== "playing" || (wasBuffering && !buffering) || (!buffering && nearTarget)) {
         _seekPending = false
         seekPendingTimeout.stop()
       }
     }
 
     if (!scrubbing) {
+      var hardSync = trackChanged || oldState !== playbackState || (wasBuffering && !buffering) || playbackState === "stopped"
       if (data.position !== undefined && data.position !== null) {
         if (!_seekPending) {
-          _posBase = Number(data.position) || 0
-          _posAt = Date.now()
-          position = _posBase
+          syncPosition(Number(data.position), hardSync)
         }
-      } else if (trackChanged || playbackState === "stopped" || (wasBuffering && !buffering)) {
-        _posBase = 0
-        _posAt = Date.now()
-        position = 0
+      } else if (trackChanged || playbackState === "stopped") {
+        syncPosition(0, true)
       } else if (oldState !== playbackState || wasBuffering !== buffering) {
-        _posBase = position
-        _posAt = Date.now()
+        syncPosition(exactPosition(), true)
       }
     }
 
@@ -348,6 +393,7 @@ Item {
     if (trackChanged) {
       _lyricsToken += 1
       _lyricsTrackPath = ""
+      _lyricsFetchedZeroDur = false
       lyrics = []
       lyricsSynced = false
       lyricsWordSynced = false
@@ -356,6 +402,10 @@ Item {
       if (newPath !== "" && !live && (lyricsVisible || barLyricsEnabled)) {
         requestLyrics()
       }
+    } else if (_lyricsFetchedZeroDur && oldDuration <= 0 && duration > 0 && newPath !== "" && !live && (lyricsVisible || barLyricsEnabled)) {
+      // Initial lookup ran before real duration was known; re-run so music-video alignment works!
+      _lyricsFetchedZeroDur = false
+      requestLyrics(true)
     }
   }
 
@@ -438,13 +488,11 @@ Item {
   function seekBy(seconds) {
     var delta = Number(seconds) || 0
     if (delta === 0) return
-    var target = Math.max(0, position + delta)
+    var target = Math.max(0, exactPosition() + delta)
     if (duration > 0) target = Math.min(duration, target)
     scrubPreview(target)
     scrubbing = false
-    position = target
-    _posBase = target
-    _posAt = Date.now()
+    syncPosition(target, true)
     _seekTarget = target
     _seekPending = true
     seekPendingTimeout.restart()
@@ -455,9 +503,7 @@ Item {
     var target = Math.max(0, Number(seconds) || 0)
     if (duration > 0) target = Math.min(duration, target)
     scrubbing = false
-    position = target
-    _posBase = target
-    _posAt = Date.now()
+    syncPosition(target, true)
     _seekTarget = target
     _seekPending = true
     seekPendingTimeout.restart()
@@ -1092,6 +1138,7 @@ Item {
     lyricsWordSynced = false
     lyricsLoading = true
     lyricsError = ""
+    _lyricsFetchedZeroDur = (duration <= 0)
     sendRpc("lyrics", { force: !!forceRefresh }, function(ok, result, err) {
       if (token !== root._lyricsToken) return
       root.lyricsLoading = false
@@ -1239,21 +1286,18 @@ Item {
     onTriggered: {
       if (root._seekPending) {
         root._seekPending = false
-        root._posBase = root.position
-        root._posAt = Date.now()
+        root.syncPosition(root.position, true)
       }
     }
   }
 
   Timer {
     id: positionClock
-    interval: (root.lyricsVisible || (root.barLyricsEnabled && root.lyricsSynced)) ? 50 : 500
+    interval: (root.lyricsVisible || (root.barLyricsEnabled && root.lyricsSynced)) ? 33 : 500
     repeat: true
     running: root.playing && !root.scrubbing && !root.audioBuffering
     onTriggered: {
-      var next = root._posBase + (Date.now() - root._posAt) / 1000 * root.speed
-      if (root.duration > 0) next = Math.min(root.duration, next)
-      root.position = Math.max(0, next)
+      root.position = root.exactPosition()
     }
   }
 

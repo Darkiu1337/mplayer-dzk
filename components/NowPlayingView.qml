@@ -847,6 +847,7 @@ Item {
           anchors.fill: parent
           visible: root.lyrics.length > 0 && !(root.service && root.service.lyricsLoading)
           clip: true
+          cacheBuffer: Style.space(260)
           spacing: Style.space(4)
           header: Item { width: 1; height: Style.space(4) }
           footer: Item { width: 1; height: Style.space(12) }
@@ -903,7 +904,9 @@ Item {
             readonly property real sungChars: isCurrent && !hasRealWords && root.service
               ? (root.service.currentLyricProgress * totalChars)
               : 0
-            readonly property real syncPos: root.position + (root.service ? root.service.effectiveLyricsOffsetSec : 0)
+            readonly property real syncPos: isCurrent
+              ? (root.position + (root.service ? root.service.effectiveLyricsOffsetSec : 0))
+              : 0
 
             width: lyricsList.width
             height: (isCurrent && wordFlow.visible ? wordFlow.implicitHeight : lyricText.implicitHeight) + Style.space(6)
@@ -950,7 +953,7 @@ Item {
                   font.bold: true
                   Behavior on opacity {
                     enabled: !Style.reduceMotion
-                    NumberAnimation { duration: 100 }
+                    NumberAnimation { duration: 80; easing.type: Easing.OutCubic }
                   }
                 }
               }

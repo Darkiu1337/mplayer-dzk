@@ -305,6 +305,47 @@ function groupSyllables(words) {
   return groups
 }
 
+// Binary search for the last synced lyric line with start <= posSec.
+function findActiveLyricIndex(lines, posSec) {
+  if (!lines || lines.length === 0) return -1
+  var lo = 0
+  var hi = lines.length - 1
+  var at = -1
+  while (lo <= hi) {
+    var mid = (lo + hi) >> 1
+    if (Number(lines[mid].start || 0) <= posSec) {
+      at = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return at
+}
+
+// Compute the exact pixel sweep width for a lyric line using pre-measured
+// per-word pixel bounds [{start, end, xStart, xEnd}] when available.
+function linePixelSweep(line, wordPixelSegs, rawTextWidth, posSec, nextStart, trackDuration) {
+  if (!line || !line.text || rawTextWidth <= 0) return 0
+  if (wordPixelSegs && wordPixelSegs.length > 0) {
+    var lastX = 0
+    for (var i = 0; i < wordPixelSegs.length; i++) {
+      var seg = wordPixelSegs[i]
+      if (posSec <= seg.start) {
+        return clamp(lastX, 0, rawTextWidth)
+      }
+      if (seg.end > seg.start && posSec < seg.end) {
+        var frac = (posSec - seg.start) / (seg.end - seg.start)
+        return clamp(seg.xStart + (seg.xEnd - seg.xStart) * frac, 0, rawTextWidth)
+      }
+      lastX = seg.xEnd
+    }
+    return rawTextWidth
+  }
+  var prog = lineWordProgress(line, posSec, nextStart, trackDuration)
+  return clamp(rawTextWidth * prog, 0, rawTextWidth)
+}
+
 // Compute the exact 0..1 visual sweep fraction for a lyric line at posSec.
 // Uses real per-word/syllable timestamps when available, falls back to exact
 // Apple Music line end duration, and finally to a balanced vocal pace estimate.

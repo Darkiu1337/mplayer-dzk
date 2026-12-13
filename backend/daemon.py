@@ -15,7 +15,6 @@ import shutil
 import signal
 import sys
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,11 +41,21 @@ class MusicDaemon:
         install_ipv4_preference()
         self._io_lock = threading.Lock()
         self._state_lock = threading.RLock()
-        self._pool = ThreadPoolExecutor(max_workers=6)
+        self._persist_lock = threading.Lock()
+        self._state_save_pending = False
+
+        # Dedicated pools so slow downloads/radio never starve playback or lyrics.
+        self._fast_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="rpc")
+        self._bg_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="bg")
 
         self._ytm = YTMusicClient()
         self._lyrics = LyricsEngine()
-        self._mpv = MpvClient(on_state_change=self._emit_state, on_eof=self._on_track_eof)
+        self._mpv = MpvClient(
+            on_state_change=self._emit_state,
+            on_eof=self._on_track_eof,
+            on_position_sync=self._emit_position,
+            on_stream_error=self._on_stream_error,
+        )
 
         # Playback & queue state
         self._revision = 0
@@ -60,6 +69,8 @@ class MusicDaemon:
         self._repeat: str = "Off"  # Off | All | One
         self._resolving: bool = False
         self._load_gen: int = 0
+        self._current_used_cached_url: bool = False
+        self._retried_gen: int = -1
         self._stream_error: str = ""
 
         # Persistent user library
@@ -76,9 +87,29 @@ class MusicDaemon:
                 "stop": self.op_stop,
                 "next": self.op_next,
                 "prev": self.op_prev,
-                "seek": lambda d: self._mpv.seek_relative(d),
+                "seek": self._mpris_seek_rel,
+                "seek_abs": self._mpris_seek_abs,
+                "get_position": self._mpv.current_position,
+                "set_volume_db": self._mpris_set_volume_db,
+                "set_speed": self._mpris_set_speed,
             }
         )
+
+    def _mpris_seek_rel(self, delta: float) -> None:
+        self._mpv.seek_relative(delta)
+        self._mpris.emit_seeked(self._mpv.current_position())
+
+    def _mpris_seek_abs(self, target: float) -> None:
+        self._mpv.seek_absolute(target)
+        self._mpris.emit_seeked(target)
+
+    def _mpris_set_volume_db(self, db: float) -> None:
+        self._mpv.set_volume_db(db)
+        self._save_state_async()
+
+    def _mpris_set_speed(self, speed: float) -> None:
+        self._mpv.set_speed(speed)
+        self._save_state_async()
 
     # ------------------------------------------------------------ persistence
 
@@ -90,6 +121,15 @@ class MusicDaemon:
 
     def _history_path(self) -> Path:
         return config_dir() / "history.json"
+
+    def _atomic_write_json(self, path: Path, data: Any, indent: int | None = None) -> None:
+        with self._persist_lock:
+            try:
+                tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(json.dumps(data, indent=indent), encoding="utf-8")
+                tmp.replace(path)
+            except Exception:
+                pass
 
     def _load_persisted(self) -> None:
         try:
@@ -130,44 +170,40 @@ class MusicDaemon:
             pass
 
     def _save_state_async(self) -> None:
+        # Coalesce rapid state updates (e.g. volume drag) into a single serialized write.
         with self._state_lock:
-            payload = {
-                "volume_db": self._mpv.volume_db,
-                "speed": self._mpv.speed,
-                "eq_preset": self._mpv.eq_preset,
-                "mono": self._mpv.mono,
-                "shuffle": self._shuffle,
-                "repeat": self._repeat,
-                "playlist_name": self._playlist_name,
-                "index": self._index,
-                "queue": self._queue[:500],
-            }
+            if self._state_save_pending:
+                return
+            self._state_save_pending = True
 
         def _write() -> None:
-            try:
-                p = self._state_path()
-                tmp = p.with_suffix(".tmp")
-                tmp.write_text(json.dumps(payload), encoding="utf-8")
-                tmp.replace(p)
-            except Exception:
-                pass
+            with self._state_lock:
+                self._state_save_pending = False
+                payload = {
+                    "volume_db": self._mpv.volume_db,
+                    "speed": self._mpv.speed,
+                    "eq_preset": self._mpv.eq_preset,
+                    "mono": self._mpv.mono,
+                    "shuffle": self._shuffle,
+                    "repeat": self._repeat,
+                    "playlist_name": self._playlist_name,
+                    "index": self._index,
+                    "queue": self._queue[:500],
+                }
+            self._atomic_write_json(self._state_path(), payload)
 
-        self._pool.submit(_write)
+        try:
+            self._bg_pool.submit(_write)
+        except RuntimeError:
+            pass
 
     def _save_favorites_async(self) -> None:
         with self._state_lock:
             favs = list(self._favorites)
-
-        def _write() -> None:
-            try:
-                p = self._favorites_path()
-                tmp = p.with_suffix(".tmp")
-                tmp.write_text(json.dumps(favs, indent=2), encoding="utf-8")
-                tmp.replace(p)
-            except Exception:
-                pass
-
-        self._pool.submit(_write)
+        try:
+            self._bg_pool.submit(self._atomic_write_json, self._favorites_path(), favs, 2)
+        except RuntimeError:
+            pass
 
     def _record_history(self, track: dict[str, Any]) -> None:
         entry = {
@@ -180,17 +216,10 @@ class MusicDaemon:
             self._history.insert(0, entry)
             self._history = self._history[:200]
             hist_copy = list(self._history)
-
-        def _write() -> None:
-            try:
-                p = self._history_path()
-                tmp = p.with_suffix(".tmp")
-                tmp.write_text(json.dumps(hist_copy), encoding="utf-8")
-                tmp.replace(p)
-            except Exception:
-                pass
-
-        self._pool.submit(_write)
+        try:
+            self._bg_pool.submit(self._atomic_write_json, self._history_path(), hist_copy)
+        except RuntimeError:
+            pass
 
     # --------------------------------------------------------------- snapshot
 
@@ -215,6 +244,7 @@ class MusicDaemon:
             if self._resolving and state == "stopped":
                 state = "playing"
             err = self._stream_error or self._mpv._stream_error
+            pos = self._mpv.current_position()
             snap = {
                 "revision": self._revision,
                 "playlist_revision": self._playlist_rev,
@@ -222,7 +252,7 @@ class MusicDaemon:
                 "buffering": buffering,
                 "track": track,
                 "logical_track": track,
-                "position": round(self._mpv.position, 3),
+                "position": round(pos, 3),
                 "duration": round(dur, 3),
                 "seekable": bool(self._mpv.seekable or (track and dur > 0)),
                 "volume": round(self._mpv.volume_db, 2),
@@ -253,8 +283,18 @@ class MusicDaemon:
 
     def _emit_state(self) -> None:
         snap = self.snapshot()
+        self._mpv.mark_state_emitted(float(snap["position"]))
         self._mpris.update(snap)
         self._write_json({"event": "runtime.state", "data": snap})
+
+    def _emit_position(self, pos: float, hard: bool) -> None:
+        """Ultra-lightweight clock sync event that bypasses MPRIS and full snapshot rebuilds."""
+        self._write_json(
+            {
+                "event": "runtime.position",
+                "data": {"position": round(pos, 3), "hard": bool(hard)},
+            }
+        )
 
     # --------------------------------------------------------- playback core
 
@@ -281,22 +321,33 @@ class MusicDaemon:
                     duration=float(t.get("duration_secs") or 0),
                 )
 
-    def _play_track_obj(self, track: dict[str, Any]) -> None:
+    def _play_track_obj(self, track: dict[str, Any], *, force_fresh_url: bool = False) -> None:
+        path = str(track.get("path") or "")
+        cached_ready = (not force_fresh_url) and self._ytm.is_cached_stream(path)
+
         with self._state_lock:
             self._load_gen += 1
             gen = self._load_gen
             self._current_track = dict(track)
             self._resolving = True
+            self._current_used_cached_url = False
             self._stream_error = ""
             self._mpv.position = 0.0
             self._mpv.duration = float(track.get("duration_secs") or 0)
+
+        # If resolving an uncached track while an old track is playing, pause old audio
+        # immediately so switching feels responsive and old track cannot fire a stale EOF.
+        if not cached_ready and self._mpv.is_running() and self._mpv.state == "playing":
+            self._mpv.set_pause(True)
+
         self._emit_state()
         self._save_state_async()
 
         def _worker() -> None:
-            path = str(track.get("path") or "")
+            if force_fresh_url:
+                self._ytm.invalidate_url(path)
             try:
-                media_url = self._ytm.resolve_stream_url(path)
+                media_url, resolved_dur, http_headers, was_cached = self._ytm.resolve_stream_info(path)
             except Exception as exc:
                 with self._state_lock:
                     if gen != self._load_gen:
@@ -310,8 +361,13 @@ class MusicDaemon:
                 if gen != self._load_gen:
                     return
                 self._resolving = False
+                self._current_used_cached_url = was_cached
+                if resolved_dur > 0 and self._mpv.duration <= 0:
+                    self._mpv.duration = resolved_dur
+                    if self._current_track is not None:
+                        self._current_track["duration_secs"] = int(resolved_dur)
             try:
-                self._mpv.load_url(media_url)
+                self._mpv.load_url(media_url, http_headers=http_headers)
             except Exception as exc:
                 with self._state_lock:
                     if gen != self._load_gen:
@@ -323,10 +379,31 @@ class MusicDaemon:
             self._record_history(track)
             self._prefetch_neighbors()
 
-        self._pool.submit(_worker)
+        self._fast_pool.submit(_worker)
+
+    def _on_stream_error(self, err_text: str) -> None:
+        # Auto-retry once with a fresh yt-dlp URL if a cached stream URL expired/403'd.
+        retry_track: dict[str, Any] | None = None
+        with self._state_lock:
+            if (
+                self._current_track
+                and self._current_used_cached_url
+                and self._retried_gen != self._load_gen
+                and not self._resolving
+            ):
+                self._retried_gen = self._load_gen
+                retry_track = dict(self._current_track)
+        if retry_track is not None:
+            self._play_track_obj(retry_track, force_fresh_url=True)
+            return
+        with self._state_lock:
+            self._stream_error = err_text
+        self._emit_state()
 
     def _on_track_eof(self) -> None:
         with self._state_lock:
+            if self._resolving:
+                return
             if self._repeat == "One" and self._current_track:
                 track = dict(self._current_track)
                 self._play_track_obj(track)
@@ -352,7 +429,7 @@ class MusicDaemon:
             self._prefetch_neighbors()
             self._save_state_async()
 
-        self._pool.submit(_worker)
+        self._bg_pool.submit(_worker)
 
     # ------------------------------------------------------------ operations
 
@@ -407,7 +484,6 @@ class MusicDaemon:
             elif self._repeat == "All":
                 self._index = 0
             else:
-                # Try RDAMVM autoplay at end of queue!
                 seed = self._current_track or self._queue[-1]
                 self._mpv.stop()
                 self._seed_autoplay_and_play(seed)
@@ -436,12 +512,13 @@ class MusicDaemon:
                 track = self._queue[self._index]
             self._play_track_obj(track)
 
-        self._pool.submit(_worker)
+        self._bg_pool.submit(_worker)
 
     def op_prev(self) -> None:
         with self._state_lock:
-            if self._mpv.position > 4.0 and self._mpv.is_running():
+            if self._mpv.current_position() > 4.0 and self._mpv.is_running():
                 self._mpv.seek_absolute(0.0)
+                self._mpris.emit_seeked(0.0)
                 return
             if not self._queue:
                 return
@@ -455,20 +532,19 @@ class MusicDaemon:
         self._play_track_obj(track)
 
     def dispatch(self, req_id: Any, op: str, params: dict[str, Any]) -> None:
-        # Fast non-blocking transport / settings ops run immediately;
-        # network/IO ops run on worker pool so controls never block.
-        if op in (
+        if op == "save":
+            self._bg_pool.submit(self._run_dispatch, req_id, op, params)
+        elif op in (
             "provider.search",
             "provider.playlists",
             "provider.tracks",
             "provider.load",
             "lyrics",
             "url.load",
-            "save",
             "device",
             "deps.check",
         ):
-            self._pool.submit(self._run_dispatch, req_id, op, params)
+            self._fast_pool.submit(self._run_dispatch, req_id, op, params)
         else:
             self._run_dispatch(req_id, op, params)
 
@@ -518,9 +594,12 @@ class MusicDaemon:
 
         if op == "seek":
             self._mpv.seek_relative(float(p.get("value") or 0))
+            self._mpris.emit_seeked(self._mpv.current_position())
             return {"ok": True}
         if op == "seek.absolute":
-            self._mpv.seek_absolute(float(p.get("value") or 0))
+            target = float(p.get("value") or 0)
+            self._mpv.seek_absolute(target)
+            self._mpris.emit_seeked(target)
             return {"ok": True}
         if op == "volume":
             self._mpv.set_volume_db(float(p.get("value") or 0))
@@ -571,11 +650,11 @@ class MusicDaemon:
             return {"ok": True}
 
         if op == "playlist.bookmark":
-            track = p.get("track") or self._current_track
-            if not isinstance(track, dict) or not track.get("path"):
-                raise ValueError("no track to bookmark")
-            path = str(track["path"])
             with self._state_lock:
+                track = p.get("track") or self._current_track
+                if not isinstance(track, dict) or not track.get("path"):
+                    raise ValueError("no track to bookmark")
+                path = str(track["path"])
                 if path in self._fav_paths:
                     self._fav_paths.discard(path)
                     self._favorites = [t for t in self._favorites if str(t.get("path") or "") != path]
@@ -643,15 +722,24 @@ class MusicDaemon:
 
         if op == "queue.remove":
             idx = int(p.get("index", -1))
+            stop_needed = False
             with self._state_lock:
                 if 0 <= idx < len(self._queue):
                     self._queue.pop(idx)
                     if idx < self._index:
                         self._index -= 1
                     elif idx == self._index:
-                        self._index = min(self._index, len(self._queue) - 1)
+                        if not self._queue:
+                            self._index = -1
+                            self._current_track = None
+                            stop_needed = True
+                        else:
+                            self._index = min(self._index, len(self._queue) - 1)
                     self._playlist_rev += 1
-            self._emit_state()
+            if stop_needed:
+                self.op_stop()
+            else:
+                self._emit_state()
             self._save_state_async()
             return {"ok": True}
 
@@ -803,7 +891,6 @@ class MusicDaemon:
         raise ValueError(f"unknown operation: {op}")
 
     def run(self) -> None:
-        # Emit initial snapshot immediately so the plugin connects on startup.
         self._emit_state()
         for raw_line in sys.stdin:
             line = raw_line.strip()
@@ -823,7 +910,10 @@ class MusicDaemon:
     def shutdown(self) -> None:
         self._mpris.stop()
         self._mpv.stop_process()
-        self._pool.shutdown(wait=False, cancel_futures=True)
+        self._ytm.shutdown()
+        self._lyrics.shutdown()
+        self._fast_pool.shutdown(wait=False, cancel_futures=True)
+        self._bg_pool.shutdown(wait=False, cancel_futures=True)
 
 
 def main() -> None:

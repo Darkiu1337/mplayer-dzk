@@ -1,10 +1,9 @@
-"""Lazy-started mpv audio engine over JSON Unix IPC."""
+"""Lazy-started mpv audio engine over JSON Unix IPC with monotonic clock sync."""
 
 from __future__ import annotations
 
 import ctypes
 import json
-import math
 import os
 import shutil
 import signal
@@ -42,12 +41,20 @@ EQ_PRESETS: dict[str, list[float]] = {
 
 
 def db_to_mpv_volume(db: float) -> float:
-    """Convert dB (-50..+6) to mpv linear percentage (0..130). 0 dB = 100%."""
+    """Convert dB (-50..+6) to mpv linear percentage (0..200). 0 dB = 100%, +6 dB ≈ 199.5%."""
     if db <= -49.5:
         return 0.0
-    # Soft perceptual curve: 10^(db/20) * 100, clamped to mpv's safe range.
     pct = (10.0 ** (db / 20.0)) * 100.0
-    return max(0.0, min(130.0, round(pct, 2)))
+    return max(0.0, min(200.0, round(pct, 2)))
+
+
+def mpv_volume_to_db(pct: float) -> float:
+    """Inverse of db_to_mpv_volume for MPRIS volume setters."""
+    import math
+
+    if pct <= 0.35:
+        return -50.0
+    return max(-50.0, min(6.0, round(20.0 * math.log10(pct / 100.0), 2)))
 
 
 def _eq_af_string(preset: str, mono: bool) -> str:
@@ -81,15 +88,19 @@ def normalize_sink_name(mpv_device: str) -> str:
 
 
 class MpvClient:
-    """Manages a lazy-spawned mpv process and emits playback/buffering/EOF callbacks."""
+    """Manages a lazy-spawned mpv process with event-driven state & drift-free clock sync."""
 
     def __init__(
         self,
         on_state_change: Callable[[], None],
         on_eof: Callable[[], None],
+        on_position_sync: Callable[[float, bool], None] | None = None,
+        on_stream_error: Callable[[str], None] | None = None,
     ) -> None:
         self._on_state_change = on_state_change
         self._on_eof = on_eof
+        self._on_position_sync = on_position_sync
+        self._on_stream_error = on_stream_error
 
         self._lock = threading.RLock()
         self._proc: subprocess.Popen[bytes] | None = None
@@ -102,7 +113,13 @@ class MpvClient:
 
         # Observed playback properties
         self.state: str = "stopped"  # stopped | playing | paused
-        self.position: float = 0.0
+        self._pos_value: float = 0.0
+        self._pos_mono: float = 0.0  # monotonic timestamp when _pos_value was observed
+        self._last_emitted_pos: float = 0.0
+        self._last_emitted_mono: float = 0.0
+        self._sync_next_pos: bool = False
+        self._awaiting_audio_advance: bool = False
+
         self.duration: float = 0.0
         self.seekable: bool = False
         self.paused_for_cache: bool = False
@@ -114,16 +131,69 @@ class MpvClient:
         self.eq_preset: str = "Flat"
         self.mono: bool = False
         self.device: str = ""  # normalized sink name (e.g. alsa_output.pci-...)
-        self._mpv_device_map: dict[str, str] = {}  # normalized -> mpv full name
+        self._mpv_device_map: dict[str, str] = {}
         self._devices_list: list[dict[str, Any]] = []
         self._stream_error: str = ""
-        self._expecting_eof_ignore: bool = False
         self._loading: bool = False
-        self._sync_next_pos: bool = False
+
+    # ------------------------------------------------------------ live clock
+
+    @property
+    def position(self) -> float:
+        return self.current_position()
+
+    @position.setter
+    def position(self, value: float) -> None:
+        with self._lock:
+            self._pos_value = max(0.0, float(value))
+            self._pos_mono = time.monotonic() if self._is_clock_running_locked() else 0.0
+
+    def _is_clock_running_locked(self) -> bool:
+        return (
+            self.state == "playing"
+            and not self._loading
+            and not self.paused_for_cache
+            and not self.seeking
+            and not self.core_idle
+            and not self.idle_active
+        )
+
+    def current_position(self) -> float:
+        with self._lock:
+            pos = self._pos_value
+            if self._pos_mono > 0.0 and self._is_clock_running_locked():
+                elapsed = max(0.0, time.monotonic() - self._pos_mono)
+                pos = pos + elapsed * self.speed
+                if self.duration > 0.0:
+                    pos = min(self.duration, pos)
+            return max(0.0, pos)
+
+    def mark_state_emitted(self, pos: float) -> None:
+        with self._lock:
+            self._last_emitted_pos = pos
+            self._last_emitted_mono = time.monotonic()
+
+    # ----------------------------------------------------------- lifecycle
 
     def is_running(self) -> bool:
         with self._lock:
             return self._proc is not None and self._proc.poll() is None and self._sock is not None
+
+    def _sink_exists(self, norm_name: str) -> bool:
+        pactl = shutil.which("pactl")
+        if not pactl or not norm_name:
+            return False
+        try:
+            out = subprocess.check_output(
+                [pactl, "list", "short", "sinks"], stderr=subprocess.DEVNULL, text=True, timeout=1.5
+            )
+            for line in out.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2 and parts[1].strip() == norm_name:
+                    return True
+        except Exception:
+            return True
+        return False
 
     def ensure_started(self) -> None:
         with self._lock:
@@ -138,6 +208,9 @@ class MpvClient:
                 except OSError:
                     pass
 
+            if self.device and not self._sink_exists(self.device):
+                self.device = ""
+
             args = [
                 mpv_bin,
                 "--idle=yes",
@@ -146,9 +219,11 @@ class MpvClient:
                 "--audio-display=no",
                 "--ytdl=no",
                 "--cache=yes",
+                "--hr-seek=yes",
                 "--demuxer-max-bytes=32MiB",
                 "--demuxer-max-back-bytes=16MiB",
-                "--volume-max=130",
+                "--network-timeout=15",
+                "--volume-max=200",
                 f"--volume={db_to_mpv_volume(self.volume_db)}",
                 f"--speed={self.speed}",
                 f"--input-ipc-server={self._sock_path}",
@@ -168,10 +243,10 @@ class MpvClient:
             )
 
         # Wait for IPC socket outside lock
-        for _ in range(60):
+        for _ in range(80):
             if self._sock_path.exists():
                 break
-            time.sleep(0.03)
+            time.sleep(0.025)
         if not self._sock_path.exists():
             raise RuntimeError("mpv IPC socket did not appear")
 
@@ -181,10 +256,10 @@ class MpvClient:
         with self._lock:
             self._sock = sock
             self._running = True
-            self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
+            self._reader_thread = threading.Thread(target=self._reader_loop, daemon=True, name="mpv-ipc")
             self._reader_thread.start()
 
-        # Observe essential properties (event-driven, zero polling!)
+        # Observe essential properties (event-driven, zero polling)
         for obs_id, prop in enumerate(
             [
                 "pause",
@@ -240,29 +315,8 @@ class MpvClient:
             except OSError:
                 pass
 
-    def _command(self, command: list[Any], timeout: float = 2.0) -> dict[str, Any]:
-        ev = threading.Event()
-        holder: dict[str, Any] = {}
-        with self._lock:
-            if not self._sock:
-                return {"error": "not running"}
-            self._req_id += 1
-            rid = self._req_id
-            self._pending[rid] = (ev, holder)
-            payload = (json.dumps({"command": command, "request_id": rid}) + "\n").encode("utf-8")
-            try:
-                self._sock.sendall(payload)
-            except OSError as exc:
-                self._pending.pop(rid, None)
-                return {"error": str(exc)}
-        ev.wait(timeout=timeout)
-        with self._lock:
-            self._pending.pop(rid, None)
-        return holder
-
     def _reader_loop(self) -> None:
         buf = b""
-        last_time_pos_emit = 0.0
         while True:
             with self._lock:
                 if not self._running or not self._sock:
@@ -283,20 +337,24 @@ class MpvClient:
                     msg = json.loads(line.decode("utf-8", errors="replace"))
                 except Exception:
                     continue
-                self._handle_mpv_msg(msg, last_time_pos_emit)
-                if msg.get("event") == "property-change" and msg.get("name") == "time-pos":
-                    last_time_pos_emit = time.monotonic()
+                self._handle_mpv_msg(msg)
 
+        unexpected = False
         with self._lock:
+            unexpected = self._running
             self._running = False
             self._sock = None
+            self._loading = False
             self.state = "stopped"
             self.idle_active = True
             self.core_idle = True
             self.paused_for_cache = False
             self.seeking = False
+            self._pos_mono = 0.0
+        if unexpected:
+            self._on_state_change()
 
-    def _handle_mpv_msg(self, msg: dict[str, Any], last_time_pos_emit: float) -> None:
+    def _handle_mpv_msg(self, msg: dict[str, Any]) -> None:
         rid = msg.get("request_id")
         if rid is not None and "error" in msg:
             with self._lock:
@@ -308,93 +366,167 @@ class MpvClient:
             return
 
         event = msg.get("event")
+        now = time.monotonic()
+
         if event == "property-change":
             name = msg.get("name")
             val = msg.get("data")
-            notify = False
+            notify_state = False
+            pos_sync: tuple[float, bool] | None = None
+
             with self._lock:
                 if name == "time-pos":
                     if val is not None:
                         new_pos = max(0.0, float(val))
-                        # Re-anchor immediately on the first frame after load/seek,
-                        # or whenever position jumps unexpectedly.
-                        if self._sync_next_pos or abs(new_pos - self.position) > 1.2:
-                            self._sync_next_pos = False
-                            notify = True
-                        self.position = new_pos
+                        prev_pos = self._pos_value
+                        self._pos_value = new_pos
+                        clock_live = self._is_clock_running_locked()
+                        self._pos_mono = now if clock_live else 0.0
+
+                        if clock_live:
+                            if self._sync_next_pos:
+                                # Re-anchor immediately on first frame after load/seek/unpause.
+                                # If audio starts at 0.000 before PipeWire drains, keep
+                                # _awaiting_audio_advance so we also lock on the first >0 frame.
+                                self._sync_next_pos = False
+                                if new_pos < 0.02:
+                                    self._awaiting_audio_advance = True
+                                self._last_emitted_pos = new_pos
+                                self._last_emitted_mono = now
+                                pos_sync = (new_pos, True)
+                            elif self._awaiting_audio_advance and new_pos > prev_pos + 0.005:
+                                self._awaiting_audio_advance = False
+                                self._last_emitted_pos = new_pos
+                                self._last_emitted_mono = now
+                                pos_sync = (new_pos, True)
+                            else:
+                                # Drift detection vs what QML currently interpolates!
+                                age = now - self._last_emitted_mono if self._last_emitted_mono > 0 else 99.0
+                                predicted = self._last_emitted_pos + max(0.0, age) * self.speed
+                                drift = abs(new_pos - predicted)
+                                if drift >= 0.045 or age >= 1.0:
+                                    self._last_emitted_pos = new_pos
+                                    self._last_emitted_mono = now
+                                    pos_sync = (new_pos, drift >= 0.35)
+
                 elif name == "duration":
                     if val is not None and float(val) > 0:
-                        self.duration = float(val)
-                        notify = True
+                        new_dur = float(val)
+                        if abs(new_dur - self.duration) > 0.25:
+                            self.duration = new_dur
+                            notify_state = True
+
                 elif name == "seekable":
                     new_s = bool(val)
                     if new_s != self.seekable:
                         self.seekable = new_s
-                        notify = True
+                        notify_state = True
+
                 elif name == "pause":
                     paused = bool(val)
                     if not self.idle_active:
                         new_state = "paused" if paused else "playing"
                         if new_state != self.state:
+                            # Freeze or resume clock anchor cleanly
+                            if paused:
+                                self._pos_value = self.current_position()
+                                self._pos_mono = 0.0
+                            else:
+                                self._pos_mono = now
+                                self._sync_next_pos = True
                             self.state = new_state
-                            notify = True
+                            notify_state = True
+
                 elif name == "idle-active":
                     self.idle_active = bool(val)
                     if self.idle_active and not self._loading and self.state != "stopped":
                         self.state = "stopped"
-                        notify = True
+                        self._pos_mono = 0.0
+                        notify_state = True
+
                 elif name == "core-idle":
                     prev = self.core_idle
                     self.core_idle = bool(val)
-                    if prev != self.core_idle:
-                        notify = True
+                    if self.core_idle:
+                        self._pos_value = self.current_position()
+                        self._pos_mono = 0.0
+                    elif self._is_clock_running_locked():
+                        self._pos_mono = now
+                        self._sync_next_pos = True
+                    if prev != self.core_idle and not self._loading:
+                        notify_state = True
+
                 elif name == "paused-for-cache":
                     prev = self.paused_for_cache
                     self.paused_for_cache = bool(val)
+                    if self.paused_for_cache:
+                        self._pos_value = self.current_position()
+                        self._pos_mono = 0.0
+                    elif self._is_clock_running_locked():
+                        self._pos_mono = now
+                        self._sync_next_pos = True
                     if prev != self.paused_for_cache:
-                        notify = True
+                        notify_state = True
+
                 elif name == "seeking":
                     prev = self.seeking
                     self.seeking = bool(val)
-                    if prev != self.seeking:
-                        notify = True
+                    if self.seeking:
+                        self._pos_mono = 0.0
+                    if prev != self.seeking and self.seeking:
+                        notify_state = True
+
                 elif name == "audio-device":
                     norm = normalize_sink_name(str(val or ""))
-                    if norm and norm != "auto" and norm != "pipewire" and norm != self.device:
+                    if norm and norm not in ("auto", "pipewire", "pulse") and norm != self.device:
                         self.device = norm
-                        notify = True
+                        notify_state = True
+
                 elif name == "audio-device-list":
                     self._update_device_list(val)
-            if notify:
+
+            if notify_state:
                 self._on_state_change()
+            elif pos_sync is not None and self._on_position_sync is not None:
+                self._on_position_sync(pos_sync[0], pos_sync[1])
 
         elif event == "playback-restart":
             # Exact moment audio begins/resumes after load or seek!
-            # Never call self._command() here — _reader_loop is the only reader thread.
             with self._lock:
                 self._loading = False
                 self.seeking = False
                 self.paused_for_cache = False
                 self.core_idle = False
+                self.idle_active = False
                 self._sync_next_pos = True
+                self._awaiting_audio_advance = self._pos_value < 0.05
                 self._stream_error = ""
                 if self.state != "paused":
                     self.state = "playing"
+                    self._pos_mono = now
+                else:
+                    self._pos_mono = 0.0
+                self._last_emitted_pos = self._pos_value
+                self._last_emitted_mono = now
             self._on_state_change()
 
         elif event == "end-file":
             reason = str(msg.get("reason") or "")
             with self._lock:
-                ignore = self._expecting_eof_ignore
-                self._expecting_eof_ignore = False
-                if not ignore:
+                loading = self._loading
+                if reason != "stop":
                     self._loading = False
-            if reason == "eof" and not ignore:
+                    self._pos_mono = 0.0
+            if reason == "eof" and not loading:
                 self._on_eof()
             elif reason == "error":
+                err_text = str(msg.get("file_error") or "playback error")
                 with self._lock:
-                    self._stream_error = str(msg.get("file_error") or "playback error")
-                self._on_state_change()
+                    self._stream_error = err_text
+                if self._on_stream_error is not None:
+                    self._on_stream_error(err_text)
+                else:
+                    self._on_state_change()
 
     def _update_device_list(self, raw: Any) -> None:
         if not isinstance(raw, list):
@@ -402,46 +534,41 @@ class MpvClient:
         dev_map: dict[str, str] = {}
         ordered: list[dict[str, Any]] = []
         seen: set[str] = set()
-        # Prefer pipewire/* sinks over pulse/* duplicates
-        for entry in raw:
-            if not isinstance(entry, dict):
-                continue
-            full = str(entry.get("name") or "")
-            if not full.startswith("pipewire/"):
-                continue
-            norm = normalize_sink_name(full)
-            if norm and norm not in seen:
-                seen.add(norm)
-                dev_map[norm] = full
-                ordered.append({"name": norm, "active": norm == self.device})
-        if not ordered:
+        for prefix in ("pipewire/", "pulse/"):
             for entry in raw:
                 if not isinstance(entry, dict):
                     continue
                 full = str(entry.get("name") or "")
-                if not full.startswith("pulse/"):
+                if not full.startswith(prefix):
                     continue
                 norm = normalize_sink_name(full)
                 if norm and norm not in seen:
                     seen.add(norm)
                     dev_map[norm] = full
                     ordered.append({"name": norm, "active": norm == self.device})
+            if ordered:
+                break
         self._mpv_device_map = dev_map
         self._devices_list = ordered
 
     # -------------------------------------------------------------- controls
 
-    def load_url(self, media_url: str) -> None:
+    def load_url(self, media_url: str, http_headers: dict[str, str] | None = None) -> None:
         self.ensure_started()
         with self._lock:
-            self._expecting_eof_ignore = not self.idle_active
             self._loading = True
-            self.position = 0.0
+            self.core_idle = True
+            self._pos_value = 0.0
+            self._pos_mono = 0.0
+            self._sync_next_pos = True
+            self._awaiting_audio_advance = True
             self.seeking = False
             self.paused_for_cache = False
             self._stream_error = ""
             self.state = "playing"
             self.idle_active = False
+        if http_headers and http_headers.get("User-Agent"):
+            self._send_async(["set_property", "user-agent", str(http_headers["User-Agent"])])
         self._send_async(["set_property", "pause", False])
         self._send_async(["loadfile", media_url, "replace"])
         self._on_state_change()
@@ -449,19 +576,27 @@ class MpvClient:
     def set_pause(self, paused: bool) -> None:
         if not self.is_running():
             return
+        now = time.monotonic()
         with self._lock:
+            self._pos_value = self.current_position()
             self.state = "paused" if paused else "playing"
+            self._pos_mono = 0.0 if paused else now
+            if not paused:
+                self._sync_next_pos = True
         self._send_async(["set_property", "pause", paused])
         self._on_state_change()
 
     def stop(self) -> None:
         with self._lock:
-            self._expecting_eof_ignore = not self.idle_active
             self._loading = False
             self.state = "stopped"
-            self.position = 0.0
+            self._pos_value = 0.0
+            self._pos_mono = 0.0
+            self._sync_next_pos = False
+            self._awaiting_audio_advance = False
             self.paused_for_cache = False
             self.seeking = False
+            self.core_idle = True
             self.idle_active = True
         if self.is_running():
             self._send_async(["stop"])
@@ -471,12 +606,15 @@ class MpvClient:
         if not self.is_running():
             return
         with self._lock:
-            target = max(0.0, self.position + delta)
+            cur = self.current_position()
+            target = max(0.0, cur + float(delta))
             if self.duration > 0:
                 target = min(self.duration, target)
-            self.position = target
+            self._pos_value = target
+            self._pos_mono = 0.0
             self.seeking = True
-        self._send_async(["seek", delta, "relative"])
+            self._sync_next_pos = True
+        self._send_async(["seek", float(delta), "relative+exact"])
         self._on_state_change()
 
     def seek_absolute(self, target: float) -> None:
@@ -486,9 +624,11 @@ class MpvClient:
             t = max(0.0, float(target))
             if self.duration > 0:
                 t = min(self.duration, t)
-            self.position = t
+            self._pos_value = t
+            self._pos_mono = 0.0
             self.seeking = True
-        self._send_async(["seek", t, "absolute"])
+            self._sync_next_pos = True
+        self._send_async(["seek", t, "absolute+exact"])
         self._on_state_change()
 
     def set_volume_db(self, db: float) -> None:
@@ -501,8 +641,13 @@ class MpvClient:
 
     def set_speed(self, speed: float) -> None:
         speed = max(0.25, min(2.0, float(speed)))
+        now = time.monotonic()
         with self._lock:
+            # Snapshot current position under old speed before switching rate.
+            self._pos_value = self.current_position()
+            self._pos_mono = now if self._is_clock_running_locked() else 0.0
             self.speed = speed
+            self._sync_next_pos = True
         if self.is_running():
             self._send_async(["set_property", "speed", speed])
         self._on_state_change()
@@ -526,7 +671,6 @@ class MpvClient:
         self._on_state_change()
 
     def list_devices(self) -> list[dict[str, Any]]:
-        # Use pactl directly so devices work even before lazy mpv starts!
         pactl = shutil.which("pactl")
         if pactl:
             try:
@@ -566,4 +710,9 @@ class MpvClient:
 
     def is_buffering(self) -> bool:
         with self._lock:
-            return self.paused_for_cache or self.seeking or (self.state == "playing" and self.core_idle)
+            return (
+                self._loading
+                or self.paused_for_cache
+                or self.seeking
+                or (self.state == "playing" and self.core_idle)
+            )

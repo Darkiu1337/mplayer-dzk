@@ -2,11 +2,15 @@
 
 Lookup order:
 1. LyricsPlus (Apple Music / Musixmatch word-level syllabus & exact line end).
+   - Smart query cleaning preserves real subtitles like "(go to bed with me?)".
+   - Multi-artist & music-video duration fallbacks recover Apple word-sync hits.
    - If the playing YouTube video duration differs from the studio master by >= 4s:
      a. Align video intro offset monotonically against LRCLIB's exact-duration match.
      b. Align non-music video intros (fallback) and mid-song skits via SponsorBlock
         `music_offtopic` segments.
-2. LRCLIB duration + version-tag scored search fallback.
+     c. If alignment fails and LRCLIB has an exact-duration synced match, prefer LRCLIB
+        instead of returning wildly drifted timestamps.
+2. LRCLIB duration + version-tag scored search fallback (with [offset:] & enhanced LRC).
 3. NetEase Cloud Music fallback.
 """
 
@@ -18,6 +22,7 @@ import math
 import os
 import re
 import threading
+import time
 import unicodedata
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -31,6 +36,7 @@ LRCLIB_BASE = "https://lrclib.net"
 SPONSORBLOCK_BASE = "https://sponsor.ajay.app"
 NETEASE_BASE = "https://music.163.com"
 
+# Aggressive strip (used for normalized comparisons and fallback queries).
 NOISE_RE = re.compile(
     r"(?i)(?:"
     r"\[.*?\]"
@@ -40,16 +46,45 @@ NOISE_RE = re.compile(
     r"|\s+lyrics?\s+video.*"
     r")"
 )
+
+# Smart strip: only strips bracketed/parenthesized metadata noise, keeping real subtitles.
+NOISE_PAREN_CONTENT = (
+    r"(?:official|lyric|lyrics|audio|video|music\s+video|mv|visualizer|visualiser"
+    r"|hd|4k|hq|explicit|clean|remaster(?:ed)?|mono|stereo|radio\s+edit"
+    r"|feat\.?|ft\.?|featuring|prod\.?|vevo|topic|bonus\s+track)"
+)
+SMART_NOISE_RE = re.compile(
+    rf"(?i)(?:"
+    rf"\s*[\[(]\s*with\s+[^)\]]+[\])]"
+    rf"|\s*[\[(][^)\]]*\b{NOISE_PAREN_CONTENT}\b[^)\]]*[\])]"
+    rf"|\s*-\s*(?:official|lyric|audio|video).*"
+    rf"|\s+official(?:\s+music)?\s+(?:video|audio).*"
+    rf"|\s+lyrics?\s+video.*"
+    rf")"
+)
+
 VIDEO_TAG_RE = re.compile(r"(?i)\b(?:official\s+(?:music\s+)?video|music\s+video|official\s+mv|mv)\b")
 VERSION_TAG_RE = re.compile(
     r"(?i)\b(live|remix|acoustic|slowed|sped\s*up|nightcore|radio\s*edit|extended|instrumental|karaoke)\b"
 )
+ARTIST_SPLIT_RE = re.compile(r"(?i)\s*(?:,|&|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bx\b|/)\s*")
 LRC_TIME_RE = re.compile(r"^\[(\d{2,}):(\d{2})(?:\.(\d{1,3}))?\]")
+LRC_OFFSET_RE = re.compile(r"(?i)^\[offset\s*:\s*([+-]?\d+)\]$")
+ENHANCED_WORD_RE = re.compile(r"<(\d{2,}):(\d{2})(?:\.(\d{1,3}))?>([^<]+)")
 YT_VID_RE = re.compile(r"(?i)(?:youtube\.com/watch\?(?:[^#]*&)?v=|youtu\.be/)([A-Za-z0-9_-]{11})(?:[&#?]|$)")
 
 
+def smart_clean_query(text: str) -> str:
+    return re.sub(r"\s+", " ", SMART_NOISE_RE.sub("", text or "")).strip()
+
+
 def clean_query(text: str) -> str:
-    return NOISE_RE.sub("", text or "").strip()
+    return re.sub(r"\s+", " ", NOISE_RE.sub("", text or "")).strip()
+
+
+def primary_artist(artist: str) -> str:
+    parts = [p.strip() for p in ARTIST_SPLIT_RE.split(artist or "") if p.strip()]
+    return parts[0] if parts else (artist or "").strip()
 
 
 def normalize_compare(text: str) -> str:
@@ -75,11 +110,13 @@ def tokens_overlap(a: str, b: str) -> bool:
     if na in nb or nb in na:
         return True
     ta = [w for w in na.split() if len(w) >= 2]
-    tb = {w for w in nb.split() if len(w) >= 2}
-    if not ta:
+    tb = [w for w in nb.split() if len(w) >= 2]
+    if not ta or not tb:
         return True
-    matched = sum(1 for w in ta if w in tb)
-    return (matched / len(ta)) >= 0.5
+    set_a, set_b = set(ta), set(tb)
+    ratio_a = sum(1 for w in ta if w in set_b) / len(ta)
+    ratio_b = sum(1 for w in tb if w in set_a) / len(tb)
+    return max(ratio_a, ratio_b) >= 0.5
 
 
 def extract_version_tags(text: str) -> set[str]:
@@ -116,40 +153,81 @@ def parse_total_duration(raw: str) -> float:
     return 0.0
 
 
+def _parse_frac_secs(mins: str, secs: str, frac_s: str | None) -> float:
+    frac = int(frac_s) / (10 ** len(frac_s)) if frac_s else 0.0
+    return int(mins) * 60.0 + int(secs) + frac
+
+
 def parse_lrc(raw: str) -> list[dict[str, Any]]:
     lines: list[dict[str, Any]] = []
+    offset_sec = 0.0
+
     for row in (raw or "").splitlines():
         row = row.strip().lstrip("\ufeff")
         if not row:
             continue
+        off_m = LRC_OFFSET_RE.match(row)
+        if off_m:
+            try:
+                # LRC spec: positive [offset:+ms] shifts lyrics earlier -> subtract from timestamp.
+                offset_sec = -float(int(off_m.group(1))) / 1000.0
+            except ValueError:
+                pass
+            continue
+
         times: list[float] = []
         while True:
             m = LRC_TIME_RE.match(row)
             if not m:
                 break
-            mins = int(m.group(1))
-            secs = int(m.group(2))
-            frac_s = m.group(3) or ""
-            frac = 0.0
-            if frac_s:
-                frac = int(frac_s) / (10 ** len(frac_s))
-            times.append(mins * 60.0 + secs + frac)
+            times.append(_parse_frac_secs(m.group(1), m.group(2), m.group(3)))
             row = row[m.end() :].lstrip()
         text = row.strip()
         if not text:
             continue
+
+        # Parse enhanced LRC word tags (<mm:ss.xx>word) if present.
+        words: list[dict[str, Any]] = []
+        if "<" in text and ENHANCED_WORD_RE.search(text):
+            word_matches = list(ENHANCED_WORD_RE.finditer(text))
+            plain_parts: list[str] = []
+            for idx, wm in enumerate(word_matches):
+                ws = max(0.0, _parse_frac_secs(wm.group(1), wm.group(2), wm.group(3)) + offset_sec)
+                wtxt = wm.group(4)
+                plain_parts.append(wtxt)
+                we = ws
+                if idx + 1 < len(word_matches):
+                    nm = word_matches[idx + 1]
+                    we = max(ws, _parse_frac_secs(nm.group(1), nm.group(2), nm.group(3)) + offset_sec)
+                w_obj: dict[str, Any] = {"start": round(ws, 3), "text": wtxt}
+                if we > ws:
+                    w_obj["end"] = round(we, 3)
+                words.append(w_obj)
+            text = "".join(plain_parts).strip()
+            if not text:
+                continue
+
         if times:
             for t in times:
-                lines.append({"start": round(t, 3), "text": text})
+                adj = max(0.0, t + offset_sec)
+                item: dict[str, Any] = {"start": round(adj, 3), "text": text}
+                if words and len(times) == 1:
+                    item["words"] = words
+                lines.append(item)
         else:
             if not (text.startswith("[") and text.endswith("]")):
                 lines.append({"start": 0.0, "text": text})
+
     lines.sort(key=lambda item: item["start"])
     return lines
 
 
 def _has_synced_timestamps(lines: list[dict[str, Any]]) -> bool:
     return any(float(l.get("start") or 0) > 0 for l in lines)
+
+
+def _has_word_timestamps(lines: list[dict[str, Any]]) -> bool:
+    return any(bool(l.get("words")) for l in lines)
 
 
 def _version_tags_conflict(raw_title: str, candidate_title: str) -> bool:
@@ -173,7 +251,7 @@ def _fetch_lyricsplus(
     if duration > 0:
         params["duration"] = str(int(round(duration)))
     try:
-        status, payload = http_json(f"{LYRICSPLUS_BASE}/v2/lyrics/get", params=params, timeout=7.0)
+        status, payload = http_json(f"{LYRICSPLUS_BASE}/v2/lyrics/get", params=params, timeout=6.5)
     except Exception:
         return [], 0.0
     if status != 200 or not isinstance(payload, dict):
@@ -224,8 +302,6 @@ def _fetch_lyricsplus(
         lines.append(item)
 
     if lp_type in ("none", "static") or not _has_synced_timestamps(lines):
-        # Return unsynced lines with master_dur = -1 sentinel so caller only uses
-        # them if LRCLIB and NetEase have no synced lyrics either.
         return lines, -1.0
 
     master_dur = parse_total_duration(str(meta.get("totalDuration") or ""))
@@ -233,12 +309,14 @@ def _fetch_lyricsplus(
 
 
 def _search_lrclib(query: str) -> list[dict[str, Any]]:
+    if not query:
+        return []
     try:
         status, data = http_json(
             f"{LRCLIB_BASE}/api/search",
             params={"q": query},
             headers={"User-Agent": APP_USER_AGENT},
-            timeout=7.0,
+            timeout=4.5,
         )
     except Exception:
         return []
@@ -254,7 +332,7 @@ def _select_best_lrclib(
     clean_title: str,
     target_dur: float,
     force_intro_hint: bool = False,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], float]:
     want_tags = extract_version_tags(raw_title)
     want_video = "video" in want_tags
     raw_title_l = raw_title.lower().strip()
@@ -280,6 +358,7 @@ def _select_best_lrclib(
             want_video and target_dur > 0 and min_dur < math.inf and (target_dur - min_dur) >= 8.0
         )
         best_lines = synced[0][1]
+        best_dur = float(synced[0][0].get("duration") or 0)
         best_score = -1e9
         for r, lines in synced:
             score = 0.0
@@ -334,17 +413,20 @@ def _select_best_lrclib(
                 r_clean_a == clean_artist_l or clean_artist_l in r_clean_a or r_clean_a in clean_artist_l
             ):
                 score += 15
+            if _has_word_timestamps(lines):
+                score += 12
 
             if score > best_score:
                 best_score = score
                 best_lines = lines
-        return best_lines
+                best_dur = dur
+        return best_lines, best_dur
 
     for r in results:
         plain = str(r.get("plainLyrics") or "").strip()
         if plain:
-            return [{"start": 0.0, "text": row.strip()} for row in plain.splitlines() if row.strip()]
-    return []
+            return [{"start": 0.0, "text": row.strip()} for row in plain.splitlines() if row.strip()], 0.0
+    return [], 0.0
 
 
 def compute_alignment_offset(apple_lines: list[dict[str, Any]], ref_lines: list[dict[str, Any]]) -> float | None:
@@ -357,12 +439,12 @@ def compute_alignment_offset(apple_lines: list[dict[str, Any]], ref_lines: list[
         if ref_cursor >= len(ref_lines):
             break
         na = normalize_compare(apple_lines[i]["text"])
-        if len(na) < 6:
+        if len(na) < 5:
             continue
         window_end = min(len(ref_lines), ref_cursor + 6)
         for j in range(ref_cursor, window_end):
             nr = normalize_compare(ref_lines[j]["text"])
-            if len(nr) < 6:
+            if len(nr) < 5:
                 continue
             if na == nr or na.startswith(nr) or nr.startswith(na):
                 deltas.append(float(ref_lines[j]["start"]) - float(apple_lines[i]["start"]))
@@ -475,11 +557,13 @@ def apply_mid_song_breaks(lines: list[dict[str, Any]], segments: list[tuple[floa
 
 
 def _fetch_netease(query: str) -> list[dict[str, Any]]:
+    if not query:
+        return []
     try:
         status, data = http_json(
             f"{NETEASE_BASE}/api/search/get/web",
             params={"s": query, "type": "1", "limit": "1"},
-            timeout=6.0,
+            timeout=5.5,
         )
         if status != 200 or not isinstance(data, dict):
             return []
@@ -492,7 +576,7 @@ def _fetch_netease(query: str) -> list[dict[str, Any]]:
         status2, data2 = http_json(
             f"{NETEASE_BASE}/api/song/lyric",
             params={"id": str(song_id), "lv": "1"},
-            timeout=6.0,
+            timeout=5.5,
         )
         if status2 != 200 or not isinstance(data2, dict):
             return []
@@ -505,12 +589,18 @@ def _fetch_netease(query: str) -> list[dict[str, Any]]:
 class LyricsEngine:
     def __init__(self, max_cache: int = 64, max_disk_cache: int = 200) -> None:
         self._lock = threading.Lock()
-        self._cache: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+        # key -> (lines, cached_at_monotonic)
+        self._cache: OrderedDict[str, tuple[list[dict[str, Any]], float]] = OrderedDict()
+        self._inflight: dict[str, threading.Event] = {}
         self._max_cache = max_cache
         self._max_disk_cache = max_disk_cache
-        self._disk_dir = cache_dir() / "lyrics"
+        self._neg_ttl = 60.0
+        self._disk_dir = cache_dir() / "lyrics_v2"
         self._disk_dir.mkdir(parents=True, exist_ok=True)
-        self._pool = ThreadPoolExecutor(max_workers=6)
+        self._pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="lyrics")
+
+    def shutdown(self) -> None:
+        self._pool.shutdown(wait=False, cancel_futures=True)
 
     def _disk_path(self, cache_key: str) -> Path:
         h = hashlib.sha1(cache_key.encode("utf-8")).hexdigest()[:20]
@@ -534,7 +624,7 @@ class LyricsEngine:
             return
         try:
             p = self._disk_path(cache_key)
-            tmp = p.with_suffix(".tmp")
+            tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_text(json.dumps(lines, separators=(",", ":")), encoding="utf-8")
             tmp.replace(p)
             files = [f for f in self._disk_dir.iterdir() if f.is_file() and f.suffix == ".json"]
@@ -548,13 +638,28 @@ class LyricsEngine:
         except Exception:
             pass
 
+    def _get_mem_cache(self, cache_key: str) -> list[dict[str, Any]] | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._cache.get(cache_key)
+            if entry is None:
+                return None
+            lines, at = entry
+            if not lines and (now - at) > self._neg_ttl:
+                self._cache.pop(cache_key, None)
+                return None
+            self._cache.move_to_end(cache_key)
+            return lines
+
     def prefetch(self, artist: str, title: str, track_path: str = "", duration: float = 0.0) -> None:
         cache_key = track_path or f"{artist}|{title}|{int(duration)}"
-        with self._lock:
-            if cache_key in self._cache:
-                return
+        if self._get_mem_cache(cache_key) is not None:
+            return
         if self._disk_path(cache_key).exists():
             return
+        with self._lock:
+            if cache_key in self._inflight:
+                return
 
         def _worker() -> None:
             try:
@@ -562,7 +667,10 @@ class LyricsEngine:
             except Exception:
                 pass
 
-        self._pool.submit(_worker)
+        try:
+            self._pool.submit(_worker)
+        except RuntimeError:
+            pass
 
     def lookup(
         self,
@@ -574,26 +682,52 @@ class LyricsEngine:
     ) -> list[dict[str, Any]]:
         cache_key = track_path or f"{artist}|{title}|{int(duration)}"
         if not force:
-            with self._lock:
-                if cache_key in self._cache:
-                    self._cache.move_to_end(cache_key)
-                    return self._cache[cache_key]
+            mem_hit = self._get_mem_cache(cache_key)
+            if mem_hit is not None:
+                return mem_hit
             disk_hit = self._read_disk_cache(cache_key)
             if disk_hit is not None:
                 with self._lock:
-                    self._cache[cache_key] = disk_hit
+                    self._cache[cache_key] = (disk_hit, time.monotonic())
                     self._cache.move_to_end(cache_key)
                 return disk_hit
 
-        lines = self._fetch(artist, title, track_path, duration)
-        with self._lock:
-            self._cache[cache_key] = lines
-            self._cache.move_to_end(cache_key)
-            while len(self._cache) > self._max_cache:
-                self._cache.popitem(last=False)
-        if lines:
-            self._write_disk_cache(cache_key, lines)
-        return lines
+        wait_ev: threading.Event | None = None
+        if not force:
+            with self._lock:
+                if cache_key in self._inflight:
+                    wait_ev = self._inflight[cache_key]
+                else:
+                    self._inflight[cache_key] = threading.Event()
+        else:
+            with self._lock:
+                self._inflight[cache_key] = threading.Event()
+
+        if wait_ev is not None:
+            wait_ev.wait(timeout=10.0)
+            mem_hit = self._get_mem_cache(cache_key)
+            if mem_hit is not None:
+                return mem_hit
+            with self._lock:
+                self._inflight[cache_key] = threading.Event()
+
+        try:
+            lines = self._fetch(artist, title, track_path, duration)
+            with self._lock:
+                self._cache[cache_key] = (lines, time.monotonic())
+                self._cache.move_to_end(cache_key)
+                while len(self._cache) > self._max_cache:
+                    self._cache.popitem(last=False)
+            # Only persist to disk when we have lines and a real duration (or non-YouTube track)
+            # so a premature duration=0 lookup doesn't lock in unaligned timestamps forever.
+            if lines and (duration > 0 or not extract_youtube_video_id(track_path)):
+                self._write_disk_cache(cache_key, lines)
+            return lines
+        finally:
+            with self._lock:
+                ev = self._inflight.pop(cache_key, None)
+                if ev:
+                    ev.set()
 
     def _fetch(self, artist: str, title: str, track_path: str, duration: float) -> list[dict[str, Any]]:
         raw_title = (title or "").strip()
@@ -603,20 +737,23 @@ class LyricsEngine:
 
         if " - " in title:
             a, t = title.split(" - ", 1)
-            ca, ct = clean_query(a), clean_query(t)
+            ca, ct = smart_clean_query(a), smart_clean_query(t)
             if ca and ct:
                 artist, title = ca, ct
 
-        clean_artist = clean_query(artist)
-        clean_title = clean_query(title)
-        query = f"{clean_artist} {clean_title}".strip() or f"{raw_artist} {raw_title}".strip()
+        smart_artist = smart_clean_query(artist)
+        smart_title = smart_clean_query(title)
+        aggr_artist = clean_query(artist)
+        aggr_title = clean_query(title)
+        prim_artist = primary_artist(smart_artist or aggr_artist)
+
+        query = f"{aggr_artist} {aggr_title}".strip() or f"{raw_artist} {raw_title}".strip()
         want_tags = extract_version_tags(raw_title)
         tempo_altered = bool(want_tags & {"slowed", "sped up", "nightcore"})
         vid = extract_youtube_video_id(track_path)
 
-        # Fire LyricsPlus, LRCLIB, and SponsorBlock in parallel so uncached
-        # tracks resolve in max(t) instead of sum(t).
-        lp_fut = self._pool.submit(_fetch_lyricsplus, raw_title, clean_artist, clean_title, duration)
+        # Fire LyricsPlus, LRCLIB, and SponsorBlock in parallel!
+        lp_fut = self._pool.submit(_fetch_lyricsplus, raw_title, smart_artist, smart_title, duration)
         lrc_fut = self._pool.submit(_search_lrclib, query)
         sb_fut = self._pool.submit(_fetch_sponsorblock_offtopic, vid) if vid else None
 
@@ -627,33 +764,75 @@ class LyricsEngine:
         if lp_lines and master_dur < 0:
             plain_fallback = lp_lines
             lp_lines = []
+
+        # Retry 1a: If smart_title had extra parentheticals or multi-artist caused a miss/mismatch
+        # (e.g., "piri & Tommy Villiers - beachin" returning a remix), try primary artist / clean title.
+        if not lp_lines:
+            alt_title = aggr_title if (aggr_title and aggr_title != smart_title) else smart_title
+            alt_artist = prim_artist if (prim_artist and prim_artist != smart_artist) else smart_artist
+            if (alt_title != smart_title) or (alt_artist != smart_artist):
+                retry_lines, retry_dur = _fetch_lyricsplus(raw_title, alt_artist, alt_title, duration)
+                if retry_lines and retry_dur >= 0:
+                    lp_lines, master_dur = retry_lines, retry_dur
+                elif retry_lines and not plain_fallback:
+                    plain_fallback = retry_lines
+
+        # Retry 1b: Music video word-sync recovery!
+        # Only await SponsorBlock if we need word-sync recovery or duration alignment
+        # (avoids stalling fast 180ms LyricsPlus studio hits behind slower APIs).
+        sb_segs: list[tuple[float, float]] | None = None
+
+        def _get_sb_segs() -> list[tuple[float, float]]:
+            nonlocal sb_segs
+            if sb_segs is None:
+                sb_segs = sb_fut.result() if sb_fut is not None else []
+            return sb_segs
+
+        if (not lp_lines or not _has_word_timestamps(lp_lines)) and sb_fut is not None and duration > 0 and not tempo_altered:
+            segs = _get_sb_segs()
+            offtopic_total = sum(max(0.0, e - s) for s, e in segs)
+            if 4.0 <= offtopic_total < duration * 0.6:
+                est_studio_dur = max(30.0, duration - offtopic_total)
+                mv_lines, mv_dur = _fetch_lyricsplus(raw_title, prim_artist or smart_artist, aggr_title or smart_title, est_studio_dur)
+                if mv_lines and mv_dur >= 0 and (_has_word_timestamps(mv_lines) or not lp_lines):
+                    lp_lines, master_dur = mv_lines, mv_dur
+
+        lrc_results: list[dict[str, Any]] | None = None
+
+        def _get_lrc_results() -> list[dict[str, Any]]:
+            nonlocal lrc_results
+            if lrc_results is None:
+                lrc_results = lrc_fut.result()
+            return lrc_results
+
         if lp_lines:
             dur_diff = abs(duration - master_dur) if (duration > 0 and master_dur > 0) else 0.0
             if tempo_altered and dur_diff >= 4.0:
                 lp_lines = []
             elif dur_diff >= 4.0:
                 intro_applied = False
-                lrc_results = lrc_fut.result()
                 exact = [
-                    r for r in lrc_results
+                    r for r in _get_lrc_results()
                     if float(r.get("duration") or 0) > 0 and abs(float(r["duration"]) - duration) <= 4.0
                 ]
+                exact_ref_lines: list[dict[str, Any]] = []
                 if exact:
-                    ref_lines = _select_best_lrclib(
-                        exact, raw_title, clean_artist, clean_title, duration, force_intro_hint=True
+                    exact_ref_lines, _ref_dur = _select_best_lrclib(
+                        exact, raw_title, aggr_artist, aggr_title, duration, force_intro_hint=True
                     )
-                    if ref_lines:
-                        offset = compute_alignment_offset(lp_lines, ref_lines)
-                        if offset is not None and 1.5 <= abs(offset) <= dur_diff + 8.0:
+                    if exact_ref_lines and _has_synced_timestamps(exact_ref_lines):
+                        offset = compute_alignment_offset(lp_lines, exact_ref_lines)
+                        if offset is not None and 1.2 <= abs(offset) <= dur_diff + 8.0:
                             lp_lines = shift_lines(lp_lines, offset)
                             intro_applied = True
 
-                if sb_fut is not None and duration > master_dur + 3.0:
-                    segs = sb_fut.result()
+                mid_applied = False
+                segs = _get_sb_segs()
+                if segs and duration > master_dur + 3.0:
                     mid_breaks: list[tuple[float, float]] = []
                     for s, e in segs:
                         seg_dur = e - s
-                        if not intro_applied and s <= 2.5 and 4.0 <= seg_dur <= dur_diff + 8.0:
+                        if not intro_applied and s <= 2.5 and 3.0 <= seg_dur <= dur_diff + 8.0:
                             lp_lines = shift_lines(lp_lines, seg_dur)
                             intro_applied = True
                             continue
@@ -661,14 +840,25 @@ class LyricsEngine:
                             mid_breaks.append((s, e))
                     if mid_breaks:
                         lp_lines = apply_mid_song_breaks(lp_lines, mid_breaks)
+                        mid_applied = True
+
+                # If duration differs hugely (>= 8s) and we could NOT align LyricsPlus at all,
+                # check if LRCLIB has an exact-duration synced match (e.g. radio edit vs extended).
+                # Note: an outro-only difference (where SponsorBlock covers the outro) is ALREADY aligned!
+                outro_covered = sum(
+                    (e - s) for s, e in segs if e >= duration - 6.0
+                )
+                unexplained_diff = max(0.0, dur_diff - outro_covered)
+                if not intro_applied and not mid_applied and unexplained_diff >= 8.0 and exact_ref_lines and _has_synced_timestamps(exact_ref_lines):
+                    return exact_ref_lines
 
             if lp_lines:
                 return lp_lines
 
         # 2. LRCLIB fallback (already fetched in parallel!)
-        lrc_results = lrc_fut.result()
-        if lrc_results:
-            picked = _select_best_lrclib(lrc_results, raw_title, clean_artist, clean_title, duration)
+        lrc_list = _get_lrc_results()
+        if lrc_list:
+            picked, _picked_dur = _select_best_lrclib(lrc_list, raw_title, aggr_artist, aggr_title, duration)
             if picked:
                 if _has_synced_timestamps(picked):
                     return picked

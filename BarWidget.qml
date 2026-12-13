@@ -36,6 +36,7 @@ BarWidget {
   readonly property string albumName: player ? player.album : demoAlbum
   readonly property string notice: player ? (player.badge !== "" ? player.badge : player.toast) : ""
   readonly property string liveLyric: player ? player.currentLyric : demoLyric
+  readonly property int liveLyricIndex: player ? player.activeLyricIndex : (demoLyric !== "" ? 0 : -1)
   readonly property real liveLyricProgress: player ? player.currentLyricProgress : demoLyricProgress
   readonly property real position: player ? player.position : demoPosition
   readonly property real duration: player ? player.duration : demoDuration
@@ -173,6 +174,12 @@ BarWidget {
     font.family: root.fontFamily
     font.pixelSize: Style.font.caption
     text: root.liveLyric
+  }
+
+  FontMetrics {
+    id: lyricFontMetrics
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.caption
   }
 
   component BarIconButton: Item {
@@ -626,60 +633,144 @@ BarWidget {
           width: staticElide ? lyricBox.maxClipWidth : lyricBox.measuredLyricWidth
           elide: staticElide ? Text.ElideRight : Text.ElideNone
 
-          property real displayProgress: root.liveLyricProgress
+          property var wordPixelSegs: []
+          property real sungWidth: root.demo ? (lyricBox.rawTextWidth * root.demoLyricProgress) : 0
+          property int _lastSyncedIdx: -2
+          property string _lastSyncedText: ""
 
-          function syncLyricAnim() {
-            lyricScroll.stop()
+          function rebuildWordPixelSegs() {
+            var segs = []
+            if (!root.player || !root.player.lyrics || root.liveLyricIndex < 0 || root.liveLyricIndex >= root.player.lyrics.length) {
+              wordPixelSegs = segs
+              return
+            }
+            var line = root.player.lyrics[root.liveLyricIndex]
+            if (!line || !line.words || line.words.length === 0) {
+              wordPixelSegs = segs
+              return
+            }
+            var prefix = ""
+            var rawW = lyricBox.rawTextWidth
+            var startFallback = Number(line.start || 0)
+            for (var i = 0; i < line.words.length; i++) {
+              var w = line.words[i]
+              if (!w || !w.text) continue
+              var txt = String(w.text)
+              if (i === line.words.length - 1) txt = txt.replace(/\s+$/, "")
+              var x0 = lyricFontMetrics.advanceWidth(prefix)
+              prefix += txt
+              var x1 = lyricFontMetrics.advanceWidth(prefix)
+              var ws = Number(w.start || startFallback)
+              var we = Number(w.end || ws)
+              segs.push({ start: ws, end: we, xStart: x0, xEnd: x1 })
+            }
+            // Normalize final edge to exact measured rawTextWidth so 100% fills the entire line cleanly.
+            var measuredTotal = lyricFontMetrics.advanceWidth(prefix)
+            if (measuredTotal > 0 && rawW > 0) {
+              var scale = rawW / measuredTotal
+              for (var k = 0; k < segs.length; k++) {
+                segs[k].xStart *= scale
+                segs[k].xEnd *= scale
+              }
+            }
+            wordPixelSegs = segs
+          }
+
+          function updateLyricFrame(dtSec) {
+            if (root.demo) {
+              sungWidth = Math.max(0, lyricBox.rawTextWidth * root.demoLyricProgress)
+              return
+            }
+            if (!root.player) {
+              sungWidth = 0
+              return
+            }
+            // Drive the service clock at native vsync rate so line transitions
+            // happen on the exact display frame (zero timer-poll delay).
+            var exact = root.player.exactPosition()
+            if (root.player.playing && !root.player.scrubbing && !root.player.audioBuffering) {
+              root.player.position = exact
+            }
+            if (!root.hasLiveLyric) {
+              sungWidth = 0
+              return
+            }
+            var idx = root.liveLyricIndex
+            var lines = root.player.lyrics
+            if (!lines || idx < 0 || idx >= lines.length) {
+              sungWidth = 0
+              return
+            }
+            var line = lines[idx]
+            var nextStart = (idx + 1 < lines.length)
+              ? Number(lines[idx + 1].start || 0)
+              : (root.duration > Number(line.start || 0) ? root.duration : 0)
+            var pos = exact + root.player.effectiveLyricsOffsetSec
+            var px = Model.linePixelSweep(line, wordPixelSegs, lyricBox.rawTextWidth, pos, nextStart, root.duration)
+            sungWidth = px
+
+            // Smooth singing-head-following scroll for overflowing lines so the
+            // active word never drifts off-screen.
+            if (canScroll) {
+              var minX = Math.min(0, lyricBox.maxClipWidth - lyricBox.measuredLyricWidth)
+              var anchorPx = lyricBox.maxClipWidth * 0.58
+              var targetX = px > anchorPx ? Math.max(minX, anchorPx - px) : 0
+              if (dtSec > 0) {
+                var alpha = Math.min(1.0, dtSec * 7.5)
+                barLyricText.x = barLyricText.x + (targetX - barLyricText.x) * alpha
+              } else {
+                barLyricText.x = targetX
+              }
+            } else if (barLyricText.x !== 0) {
+              barLyricText.x = 0
+            }
+          }
+
+          function syncLyricAnim(force) {
+            var idx = root.liveLyricIndex
+            var txt = root.liveLyric
+            if (!force && idx === _lastSyncedIdx && txt === _lastSyncedText) return
+            _lastSyncedIdx = idx
+            _lastSyncedText = txt
             barLyricText.x = 0
-            // Snap progress immediately to the new line's start so there is no
-            // backward sweep when transitioning from 1.0 -> 0.0 on the next line.
-            progressSmooth.enabled = false
-            displayProgress = root.liveLyricProgress
-            progressSmooth.enabled = !Style.reduceMotion
-            if (Style.reduceMotion || text === "") {
+            rebuildWordPixelSegs()
+            updateLyricFrame(0)
+            if (Style.reduceMotion || txt === "") {
               lyricClip.opacity = 1
             } else {
               lyricFade.restart()
             }
-            if (canScroll) lyricScroll.start()
+          }
+
+          // Native vsync-locked frame loop (60/120/144Hz): zero 50ms animation
+          // lag and zero timer-vs-vsync micro-stutter. Automatically pauses
+          // whenever lyrics are off, bar is hidden, or under fullscreen.
+          FrameAnimation {
+            id: lyricFrameAnim
+            running: root.showBarLyrics && !root.verticalBar && !root.demo && root.playing
+              && !Style.reduceMotion && !!root.player && root.player.lyricsSynced
+              && !root.player.audioBuffering && !root.player.scrubbing
+              && (!root.bar || !root.bar.barHidden) && !root.underFullscreen
+            onTriggered: barLyricText.updateLyricFrame(frameTime)
           }
 
           Connections {
             target: root
+            function onLiveLyricIndexChanged() { barLyricText.syncLyricAnim(false) }
+            function onLiveLyricChanged() { barLyricText.syncLyricAnim(false) }
             function onLiveLyricProgressChanged() {
-              barLyricText.displayProgress = root.liveLyricProgress
+              if (!lyricFrameAnim.running) barLyricText.updateLyricFrame(0)
             }
           }
 
-          Behavior on displayProgress {
-            id: progressSmooth
-            enabled: !Style.reduceMotion
-            NumberAnimation { duration: 50; easing.type: Easing.Linear }
-          }
-
-          onTextChanged: syncLyricAnim()
           onCanScrollChanged: {
-            lyricScroll.stop()
-            barLyricText.x = 0
-            if (canScroll) lyricScroll.start()
+            if (!canScroll) barLyricText.x = 0
           }
+          Component.onCompleted: syncLyricAnim(true)
 
           SequentialAnimation {
             id: lyricFade
-            NumberAnimation { target: lyricClip; property: "opacity"; from: 0.35; to: 1.0; duration: Style.duration(180); easing.type: Easing.OutCubic }
-          }
-
-          SequentialAnimation {
-            id: lyricScroll
-            PauseAnimation { duration: 750 }
-            NumberAnimation {
-              target: barLyricText
-              property: "x"
-              from: 0
-              to: Math.min(0, lyricBox.maxClipWidth - lyricBox.measuredLyricWidth)
-              duration: Math.max(1200, Math.abs(lyricBox.measuredLyricWidth - lyricBox.maxClipWidth) * 24)
-              easing.type: Easing.InOutSine
-            }
+            NumberAnimation { target: lyricClip; property: "opacity"; from: 0.35; to: 1.0; duration: Style.duration(160); easing.type: Easing.OutCubic }
           }
         }
 
@@ -690,7 +781,7 @@ BarWidget {
           anchors.top: barLyricText.top
           anchors.bottom: barLyricText.bottom
           x: barLyricText.x
-          width: Math.max(0, Math.round(lyricBox.rawTextWidth * barLyricText.displayProgress))
+          width: Math.max(0, Math.min(lyricBox.rawTextWidth, barLyricText.sungWidth))
           clip: true
 
           Text {

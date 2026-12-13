@@ -1,15 +1,19 @@
-"""YouTube Music & YouTube provider, OAuth playlists, RDAMVM radio, and yt-dlp URL cache."""
+"""YouTube Music & YouTube provider, OAuth playlists, RDAMVM radio, and fast stream resolver."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
+import urllib.parse
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +35,41 @@ YTM_PARAMS_VIDEOS = "EgWKAQIQAWoMEAMQBBAJEAoQBRAV"
 
 ISO_DUR_RE = re.compile(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$")
 YT_VID_RE = re.compile(r"(?i)(?:youtube\.com/watch\?(?:[^#]*&)?v=|youtu\.be/)([A-Za-z0-9_-]{11})(?:[&#?]|$)")
+GUSER_SIZE_RE = re.compile(r"=w\d+-h\d+[^&\s]*$")
+
+STREAM_HOSTS = ("youtube.com", "youtu.be", "soundcloud.com", "bandcamp.com", "music.youtube.com")
+
+_ytdlp_import_lock = threading.Lock()
+_ytdlp_mod: Any = None
+_ytdlp_checked: bool = False
+
+
+def _get_ytdlp_module() -> Any:
+    """Lazily import yt_dlp in-process (works with site-packages or Python zipapp binaries)."""
+    global _ytdlp_mod, _ytdlp_checked
+    if _ytdlp_checked:
+        return _ytdlp_mod
+    with _ytdlp_import_lock:
+        if _ytdlp_checked:
+            return _ytdlp_mod
+        try:
+            import yt_dlp  # type: ignore[import-not-found]
+
+            _ytdlp_mod = yt_dlp
+        except Exception:
+            ytdlp_bin = shutil.which("yt-dlp")
+            if ytdlp_bin:
+                try:
+                    # Arch/Linux system /usr/bin/yt-dlp is a Python zipapp archive.
+                    if ytdlp_bin not in sys.path:
+                        sys.path.append(ytdlp_bin)
+                    import yt_dlp  # type: ignore[import-not-found]
+
+                    _ytdlp_mod = yt_dlp
+                except Exception:
+                    _ytdlp_mod = None
+        _ytdlp_checked = True
+        return _ytdlp_mod
 
 
 def parse_clock_duration(text: str) -> int:
@@ -65,15 +104,36 @@ def extract_video_id(path: str) -> str:
 
 
 def _best_thumb(thumbnails: list[dict[str, Any]] | None, vid: str = "") -> str:
+    if thumbnails:
+        # Prefer crisp square YouTube Music album art over cropped video thumbnails.
+        for t in reversed(thumbnails):
+            u = str((t or {}).get("url") or "")
+            if "lh3.googleusercontent.com" in u:
+                return GUSER_SIZE_RE.sub("=w360-h360-l90-rj", u)
     if vid:
         return f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg"
     if thumbnails:
-        return str(thumbnails[-1].get("url") or "")
+        return str((thumbnails[-1] or {}).get("url") or "")
     return ""
 
 
+def _parse_stream_expiry(stream_url: str, default_ttl: float = 10800.0) -> float:
+    now = time.time()
+    try:
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(stream_url).query)
+        exp_raw = (qs.get("expire") or [""])[0]
+        if exp_raw:
+            exp_ts = float(exp_raw)
+            if exp_ts > now + 120:
+                # Refresh 10 minutes before actual Google CDN expiry.
+                return exp_ts - 600.0
+    except Exception:
+        pass
+    return now + default_ttl
+
+
 class YTMusicClient:
-    """Self-contained YouTube Music search, radio, OAuth playlists, and stream URL cache."""
+    """Self-contained YouTube Music search, radio, OAuth playlists, and warm stream resolver."""
 
     def __init__(self) -> None:
         self._oauth_lock = threading.Lock()
@@ -84,15 +144,23 @@ class YTMusicClient:
         self._refresh_token: str = ""
         self._load_or_import_oauth()
 
+        # In-memory TTL cache: key -> (stream_url, expires_at, duration_secs, http_headers)
         self._url_lock = threading.Lock()
+        self._url_cache: OrderedDict[str, tuple[str, float, float, dict[str, str]]] = OrderedDict()
         self._url_inflight: dict[str, threading.Event] = {}
-        self._audio_cache_dir = cache_dir() / "audio"
-        self._audio_cache_dir.mkdir(parents=True, exist_ok=True)
-        self._max_audio_files = 24
-        self._max_audio_bytes = 160 * 1024 * 1024
+        self._max_url_cache = 128
+
+        # Thread-local warm YoutubeDL instances so concurrent prefetch & play never serialize.
+        self._ydl_local = threading.local()
+        self._prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ytm-prefetch")
+        self._search_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ytm-search")
 
         self._pl_cache_path = cache_dir() / "ytmusic_cache.json"
         self._pl_lock = threading.Lock()
+
+    def shutdown(self) -> None:
+        self._prefetch_pool.shutdown(wait=False, cancel_futures=True)
+        self._search_pool.shutdown(wait=False, cancel_futures=True)
 
     # ------------------------------------------------------------------ OAuth
 
@@ -112,7 +180,7 @@ class YTMusicClient:
 
     def _save_oauth(self) -> None:
         p = self._creds_path()
-        tmp = p.with_suffix(".tmp")
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(
             json.dumps(
                 {
@@ -168,11 +236,18 @@ class YTMusicClient:
         if provider == "youtube":
             return self._innertube_search(query, params=YTM_PARAMS_VIDEOS, limit=limit, provider="youtube")
         if provider == "yt":
-            songs = self._innertube_search(query, params=YTM_PARAMS_SONGS, limit=max(8, limit // 2), provider="ytmusic")
-            vids = self._innertube_search(query, params=YTM_PARAMS_VIDEOS, limit=max(8, limit // 2), provider="youtube")
+            half = max(8, limit // 2)
+            f_songs = self._search_pool.submit(
+                self._innertube_search, query, YTM_PARAMS_SONGS, half, "ytmusic"
+            )
+            f_vids = self._search_pool.submit(
+                self._innertube_search, query, YTM_PARAMS_VIDEOS, half, "youtube"
+            )
+            songs = f_songs.result()
+            vids = f_vids.result()
             seen = {t["path"] for t in songs}
             return (songs + [v for v in vids if v["path"] not in seen])[:limit]
-        # Default: ytmusic songs first (studio ATV tracks!), then videos if few results.
+        # Default: ytmusic songs first (studio ATV tracks!), then unfiltered if few results.
         songs = self._innertube_search(query, params=YTM_PARAMS_SONGS, limit=limit, provider="ytmusic")
         if len(songs) < 5:
             extra = self._innertube_search(query, params=None, limit=limit, provider="ytmusic")
@@ -241,19 +316,15 @@ class YTMusicClient:
         album = ""
         dur_secs = 0
         if len(col_texts) >= 2:
-            # Segments separated by " • "
             segs = [s.strip() for s in "".join(col_texts[1]).split("•") if s.strip()]
-            # Drop leading type labels like "Song", "Video"
             if segs and segs[0].lower() in ("song", "video", "single", "ep"):
                 segs = segs[1:]
-            # Extract trailing duration mm:ss
             for seg in list(segs):
                 d = parse_clock_duration(seg)
                 if d > 0:
                     dur_secs = d
                     segs.remove(seg)
                     break
-            # Drop view/play counts like "13M plays", "54K views"
             segs = [s for s in segs if not re.search(r"\b(plays|views)\b", s, re.I)]
             if segs:
                 artist = segs[0]
@@ -311,12 +382,12 @@ class YTMusicClient:
                         artist = "".join(
                             str(x.get("text") or "") for x in ((r.get("shortBylineText") or {}).get("runs") or [])
                         ).strip()
-                        # Strip trailing " • 2:20" if present
                         if " • " in artist:
                             artist = artist.split(" • ", 1)[0].strip()
                         dur_text = "".join(
                             str(x.get("text") or "") for x in ((r.get("lengthText") or {}).get("runs") or [])
                         ).strip()
+                        thumbs = ((r.get("thumbnail") or {}).get("thumbnails")) or None
                         if title:
                             out.append(
                                 {
@@ -324,7 +395,7 @@ class YTMusicClient:
                                     "artist": artist,
                                     "album": "",
                                     "path": f"https://music.youtube.com/watch?v={vid}",
-                                    "album_art_url": _best_thumb(None, vid),
+                                    "album_art_url": _best_thumb(thumbs, vid),
                                     "duration_secs": parse_clock_duration(dur_text),
                                     "stream": True,
                                     "provider_meta": {"provider": "ytmusic"},
@@ -354,7 +425,9 @@ class YTMusicClient:
     def _save_pl_cache(self, data: dict[str, Any]) -> None:
         with self._pl_lock:
             try:
-                tmp = self._pl_cache_path.with_suffix(".tmp")
+                tmp = self._pl_cache_path.with_name(
+                    f"{self._pl_cache_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                )
                 tmp.write_text(json.dumps(data), encoding="utf-8")
                 tmp.replace(self._pl_cache_path)
             except Exception:
@@ -423,7 +496,6 @@ class YTMusicClient:
 
         token = self._get_access_token()
         if not token:
-            # Fallback to yt-dlp flat-playlist for public playlists!
             tracks = self._ytdlp_playlist(playlist_id)
             if tracks:
                 cached_map[playlist_id] = {"at": time.time(), "items": tracks}
@@ -514,13 +586,7 @@ class YTMusicClient:
         )
         try:
             out = subprocess.check_output(
-                [
-                    "yt-dlp",
-                    "--force-ipv4",
-                    "--flat-playlist",
-                    "-J",
-                    url,
-                ],
+                ["yt-dlp", "--force-ipv4", "--flat-playlist", "-J", url],
                 stderr=subprocess.DEVNULL,
                 timeout=20,
                 text=True,
@@ -552,7 +618,100 @@ class YTMusicClient:
             )
         return tracks
 
-    # ----------------------------------------- Direct URL resolution + cache
+    # ----------------------------------------- Warm yt_dlp stream URL resolver
+
+    def _get_thread_ydl(self) -> Any:
+        ydl = getattr(self._ydl_local, "ydl", None)
+        if ydl is not None:
+            return ydl
+        mod = _get_ytdlp_module()
+        if mod is None:
+            return None
+        ydl = mod.YoutubeDL(
+            {
+                "format": "bestaudio[protocol=https]/bestaudio/best",
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "source_address": "0.0.0.0",
+                "socket_timeout": 12,
+                "extract_flat": False,
+            }
+        )
+        self._ydl_local.ydl = ydl
+        return ydl
+
+    def _cache_key(self, track_path: str) -> str:
+        vid = extract_video_id(track_path)
+        if vid:
+            return f"yt:{vid}"
+        return "url:" + hashlib.sha1(track_path.encode("utf-8")).hexdigest()[:20]
+
+    def _get_cached_url(self, key: str) -> tuple[str, float, dict[str, str]] | None:
+        now = time.time()
+        with self._url_lock:
+            entry = self._url_cache.get(key)
+            if not entry:
+                return None
+            url, exp, dur, hdrs = entry
+            if now >= exp:
+                self._url_cache.pop(key, None)
+                return None
+            self._url_cache.move_to_end(key)
+            return url, dur, dict(hdrs)
+
+    def _store_cached_url(
+        self, key: str, stream_url: str, duration: float = 0.0, headers: dict[str, str] | None = None
+    ) -> None:
+        exp = _parse_stream_expiry(stream_url)
+        with self._url_lock:
+            self._url_cache[key] = (stream_url, exp, duration, dict(headers or {}))
+            self._url_cache.move_to_end(key)
+            while len(self._url_cache) > self._max_url_cache:
+                self._url_cache.popitem(last=False)
+
+    def _extract_stream_info(self, track_path: str) -> tuple[str, float, dict[str, str]]:
+        # Fast path: warm in-process yt_dlp (~0.9s vs ~8.2s full download!)
+        ydl = self._get_thread_ydl()
+        if ydl is not None:
+            info = ydl.extract_info(track_path, download=False)
+            if isinstance(info, dict):
+                if info.get("entries"):
+                    info = next((e for e in info["entries"] if e), None) or info
+                url = str(info.get("url") or "")
+                if url:
+                    dur = float(info.get("duration") or 0)
+                    hdrs = info.get("http_headers") if isinstance(info.get("http_headers"), dict) else {}
+                    return url, dur, {str(k): str(v) for k, v in hdrs.items()}
+
+        # Fallback: subprocess yt-dlp -g (if yt-dlp is a standalone binary)
+        ytdlp = shutil.which("yt-dlp")
+        if not ytdlp:
+            raise RuntimeError("yt-dlp is not installed")
+        res = subprocess.run(
+            [
+                ytdlp,
+                "--force-ipv4",
+                "--no-playlist",
+                "--no-warnings",
+                "-g",
+                "-f",
+                "bestaudio[protocol=https]/bestaudio/best",
+                "--",
+                track_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=25,
+            text=True,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or "").strip().splitlines()
+            raise RuntimeError(err[-1] if err else "yt-dlp resolution failed")
+        lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+        if not lines:
+            raise RuntimeError("yt-dlp returned no stream URL")
+        return lines[0], 0.0, {}
 
     def resolve_metadata(self, url: str) -> dict[str, Any] | None:
         """Resolve a single pasted URL (YouTube, SoundCloud, direct stream, local file)."""
@@ -570,159 +729,133 @@ class YTMusicClient:
                 "stream": False,
                 "provider_meta": {"provider": "local"},
             }
-        if not shutil.which("yt-dlp"):
-            return {"title": url, "artist": "", "path": url, "duration_secs": 0, "stream": True}
-        try:
-            out = subprocess.check_output(
-                ["yt-dlp", "--force-ipv4", "--no-playlist", "-j", "-f", "bestaudio/best", url],
-                stderr=subprocess.DEVNULL,
-                timeout=15,
-                text=True,
-            )
-            info = json.loads(out.splitlines()[0])
-            vid = str(info.get("id") or extract_video_id(url))
-            canonical = f"https://music.youtube.com/watch?v={vid}" if vid else url
-            return {
-                "title": str(info.get("track") or info.get("title") or url),
-                "artist": str(info.get("artist") or info.get("uploader") or "").removesuffix(" - Topic").strip(),
-                "album": str(info.get("album") or ""),
-                "path": canonical,
-                "album_art_url": _best_thumb(None, vid) if vid else str(info.get("thumbnail") or ""),
-                "duration_secs": int(float(info.get("duration") or 0)),
-                "stream": True,
-                "provider_meta": {"provider": "ytmusic" if vid else "radio"},
-            }
-        except Exception:
-            return {"title": url, "artist": "", "path": url, "duration_secs": 0, "stream": True}
 
-    def _cache_stem(self, track_path: str) -> str:
-        vid = extract_video_id(track_path)
-        if vid:
-            return f"yt_{vid}"
-        import hashlib
-
-        return "url_" + hashlib.sha1(track_path.encode("utf-8")).hexdigest()[:16]
-
-    def _find_cached_audio(self, stem: str) -> Path | None:
-        for p in self._audio_cache_dir.glob(f"{stem}.*"):
-            if p.suffix in (".part", ".tmp", ".ytdl"):
-                continue
-            if p.is_file() and p.stat().st_size > 1024:
-                try:
-                    os.utime(p, None)
-                except OSError:
-                    pass
-                return p
-        return None
-
-    def _evict_audio_cache(self) -> None:
-        files = [
-            p
-            for p in self._audio_cache_dir.iterdir()
-            if p.is_file() and p.suffix not in (".part", ".tmp", ".ytdl")
-        ]
-        files.sort(key=lambda p: p.stat().st_mtime)
-        total_bytes = sum(p.stat().st_size for p in files)
-        while files and (len(files) > self._max_audio_files or total_bytes > self._max_audio_bytes):
-            victim = files.pop(0)
+        info: dict[str, Any] | None = None
+        ydl = self._get_thread_ydl()
+        if ydl is not None:
             try:
-                sz = victim.stat().st_size
-                victim.unlink()
-                total_bytes -= sz
-            except OSError:
-                pass
+                raw = ydl.extract_info(url, download=False)
+                if isinstance(raw, dict):
+                    info = raw
+            except Exception:
+                info = None
 
-    def resolve_stream_url(self, track_path: str) -> str:
-        """Resolve track_path to a local cached audio file (for yt-dlp sources) or direct URL."""
+        if info is None and shutil.which("yt-dlp"):
+            try:
+                out = subprocess.check_output(
+                    ["yt-dlp", "--force-ipv4", "--no-playlist", "-j", "-f", "bestaudio/best", url],
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    text=True,
+                )
+                info = json.loads(out.splitlines()[0])
+            except Exception:
+                info = None
+
+        if not info:
+            return {"title": url, "artist": "", "path": url, "duration_secs": 0, "stream": True}
+
+        vid = str(info.get("id") or extract_video_id(url))
+        is_yt = bool(vid and ("youtube" in str(info.get("extractor_key") or "").lower() or extract_video_id(url)))
+        canonical = f"https://music.youtube.com/watch?v={vid}" if is_yt else url
+        dur = float(info.get("duration") or 0)
+        # Immediately prime the stream URL cache so playback starts with 0 extra yt-dlp calls!
+        stream_url = str(info.get("url") or "")
+        if stream_url:
+            hdrs = info.get("http_headers") if isinstance(info.get("http_headers"), dict) else {}
+            self._store_cached_url(self._cache_key(canonical), stream_url, dur, hdrs)
+        return {
+            "title": str(info.get("track") or info.get("title") or url),
+            "artist": str(info.get("artist") or info.get("uploader") or "").removesuffix(" - Topic").strip(),
+            "album": str(info.get("album") or ""),
+            "path": canonical,
+            "album_art_url": _best_thumb(None, vid) if is_yt else str(info.get("thumbnail") or ""),
+            "duration_secs": int(dur),
+            "stream": True,
+            "provider_meta": {"provider": "ytmusic" if is_yt else "radio"},
+        }
+
+    def is_cached_stream(self, track_path: str) -> bool:
+        track_path = (track_path or "").strip()
+        if not track_path or track_path.startswith("/") or track_path.startswith("file://"):
+            return True
+        if not any(host in track_path for host in STREAM_HOSTS):
+            return True
+        return self._get_cached_url(self._cache_key(track_path)) is not None
+
+    def resolve_stream_info(self, track_path: str) -> tuple[str, float, dict[str, str], bool]:
+        """Resolve track_path -> (media_url, duration_secs, http_headers, was_cached)."""
         track_path = (track_path or "").strip()
         if not track_path:
             raise ValueError("empty track path")
         if track_path.startswith("/") or track_path.startswith("file://"):
-            return track_path.removeprefix("file://")
-        if not any(host in track_path for host in ("youtube.com", "youtu.be", "soundcloud.com", "bandcamp.com")):
-            return track_path
+            return track_path.removeprefix("file://"), 0.0, {}, True
+        if not any(host in track_path for host in STREAM_HOSTS):
+            return track_path, 0.0, {}, True
 
-        stem = self._cache_stem(track_path)
-        hit = self._find_cached_audio(stem)
+        key = self._cache_key(track_path)
+        hit = self._get_cached_url(key)
         if hit is not None:
-            return str(hit)
+            return hit[0], hit[1], hit[2], True
 
         wait_ev: threading.Event | None = None
         with self._url_lock:
-            if stem in self._url_inflight:
-                wait_ev = self._url_inflight[stem]
+            if key in self._url_inflight:
+                wait_ev = self._url_inflight[key]
             else:
-                self._url_inflight[stem] = threading.Event()
+                self._url_inflight[key] = threading.Event()
 
         if wait_ev is not None:
-            wait_ev.wait(timeout=35.0)
-            hit = self._find_cached_audio(stem)
+            wait_ev.wait(timeout=25.0)
+            hit = self._get_cached_url(key)
             if hit is not None:
-                return str(hit)
+                return hit[0], hit[1], hit[2], True
+            # If the in-flight request failed, claim a fresh attempt cleanly.
+            with self._url_lock:
+                self._url_inflight[key] = threading.Event()
 
         try:
-            ytdlp = shutil.which("yt-dlp")
-            if not ytdlp:
-                raise RuntimeError("yt-dlp is not installed")
-            out_tmpl = str(self._audio_cache_dir / f"{stem}.%(ext)s")
-            res = subprocess.run(
-                [
-                    ytdlp,
-                    "--force-ipv4",
-                    "--no-playlist",
-                    "--no-warnings",
-                    "-q",
-                    "-f",
-                    "bestaudio[protocol=https]/bestaudio/best",
-                    "-o",
-                    out_tmpl,
-                    "--",
-                    track_path,
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                timeout=35,
-                text=True,
-            )
-            if res.returncode != 0:
-                err = (res.stderr or "").strip().splitlines()
-                raise RuntimeError(err[-1] if err else "yt-dlp download failed")
-            hit = self._find_cached_audio(stem)
-            if hit is None:
-                raise RuntimeError("audio file not found after download")
-            self._evict_audio_cache()
-            return str(hit)
+            url, dur, hdrs = self._extract_stream_info(track_path)
+            self._store_cached_url(key, url, dur, hdrs)
+            return url, dur, hdrs, False
         finally:
             with self._url_lock:
-                ev = self._url_inflight.pop(stem, None)
+                ev = self._url_inflight.pop(key, None)
                 if ev:
                     ev.set()
 
+    def resolve_stream_url(self, track_path: str) -> str:
+        url, _dur, _hdrs, _cached = self.resolve_stream_info(track_path)
+        return url
+
     def invalidate_url(self, track_path: str) -> None:
-        stem = self._cache_stem(track_path)
-        for p in self._audio_cache_dir.glob(f"{stem}.*"):
-            try:
-                p.unlink()
-            except OSError:
-                pass
+        key = self._cache_key(track_path)
+        with self._url_lock:
+            self._url_cache.pop(key, None)
 
     def prefetch_url(self, track_path: str) -> None:
-        if not track_path or track_path.startswith("/"):
+        track_path = (track_path or "").strip()
+        if not track_path or track_path.startswith("/") or track_path.startswith("file://"):
             return
-        stem = self._cache_stem(track_path)
-        if self._find_cached_audio(stem) is not None:
+        if not any(host in track_path for host in STREAM_HOSTS):
+            return
+        key = self._cache_key(track_path)
+        if self._get_cached_url(key) is not None:
             return
         with self._url_lock:
-            if stem in self._url_inflight:
+            if key in self._url_inflight:
                 return
 
         def _worker() -> None:
             try:
-                self.resolve_stream_url(track_path)
+                self.resolve_stream_info(track_path)
             except Exception:
                 pass
 
-        threading.Thread(target=_worker, daemon=True).start()
+        try:
+            self._prefetch_pool.submit(_worker)
+        except RuntimeError:
+            pass
 
     def download_track(self, track: dict[str, Any]) -> str:
         ytdlp = shutil.which("yt-dlp")

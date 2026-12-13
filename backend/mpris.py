@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from typing import Any, Callable
 
@@ -22,6 +23,19 @@ IFACE_PLAYER = "org.mpris.MediaPlayer2.Player"
 IFACE_PROPS = "org.freedesktop.DBus.Properties"
 
 
+def _db_to_mpris_vol(db: float) -> float:
+    if db <= -49.5:
+        return 0.0
+    return max(0.0, min(2.0, round(10.0 ** (db / 20.0), 4)))
+
+
+def _mpris_vol_to_db(vol: float) -> float:
+    v = float(vol)
+    if v <= 0.0035:
+        return -50.0
+    return max(-50.0, min(6.0, round(20.0 * math.log10(v), 2)))
+
+
 class MprisBridge:
     """Publishes playback state on D-Bus MPRIS2 when python-dbus + PyGObject are available."""
 
@@ -31,6 +45,7 @@ class MprisBridge:
         self._loop: Any = None
         self._thread: threading.Thread | None = None
         self._snapshot: dict[str, Any] = {}
+        self._last_emitted: dict[str, Any] = {}
         if _HAS_DBUS:
             self._start()
 
@@ -47,7 +62,7 @@ class MprisBridge:
                 self._obj = None
                 self._loop = None
 
-        self._thread = threading.Thread(target=_run, daemon=True)
+        self._thread = threading.Thread(target=_run, daemon=True, name="mpris")
         self._thread.start()
 
     def update(self, snapshot: dict[str, Any]) -> None:
@@ -55,6 +70,14 @@ class MprisBridge:
         if self._obj and self._loop:
             try:
                 GLib.idle_add(self._obj.emit_changed)
+            except Exception:
+                pass
+
+    def emit_seeked(self, pos_sec: float) -> None:
+        if self._obj and self._loop:
+            pos_us = max(0, int(float(pos_sec) * 1_000_000))
+            try:
+                GLib.idle_add(self._obj.emit_seeked, pos_us)
             except Exception:
                 pass
 
@@ -73,13 +96,22 @@ if _HAS_DBUS:
             super().__init__(bus_name, MPRIS_PATH)
             self._bridge = bridge
 
+        def _live_position_us(self) -> int:
+            getter = self._bridge._callbacks.get("get_position")
+            if getter:
+                try:
+                    return max(0, int(float(getter()) * 1_000_000))
+                except Exception:
+                    pass
+            return max(0, int(float(self._bridge._snapshot.get("position") or 0) * 1_000_000))
+
         def _player_props(self) -> dict[str, Any]:
             snap = self._bridge._snapshot
             st = str(snap.get("state") or "stopped")
             status = "Playing" if st == "playing" else ("Paused" if st == "paused" else "Stopped")
             track = snap.get("track") or {}
             dur_us = int(float(snap.get("duration") or 0) * 1_000_000)
-            pos_us = int(float(snap.get("position") or 0) * 1_000_000)
+            pos_us = self._live_position_us()
             meta: dict[str, Any] = {
                 "mpris:trackid": dbus.ObjectPath("/org/mpris/MediaPlayer2/track/0"),
                 "mpris:length": dbus.Int64(max(0, dur_us)),
@@ -97,8 +129,8 @@ if _HAS_DBUS:
                 "Rate": dbus.Double(float(snap.get("speed") or 1.0)),
                 "Shuffle": dbus.Boolean(bool(snap.get("shuffle"))),
                 "Metadata": dbus.Dictionary(meta, signature="sv"),
-                "Volume": dbus.Double(1.0),
-                "Position": dbus.Int64(max(0, pos_us)),
+                "Volume": dbus.Double(_db_to_mpris_vol(float(snap.get("volume") or 0.0))),
+                "Position": dbus.Int64(pos_us),
                 "MinimumRate": dbus.Double(0.25),
                 "MaximumRate": dbus.Double(2.0),
                 "CanGoNext": dbus.Boolean(True),
@@ -123,25 +155,49 @@ if _HAS_DBUS:
         def emit_changed(self) -> bool:
             try:
                 props = self._player_props()
-                self.PropertiesChanged(
-                    IFACE_PLAYER,
-                    dbus.Dictionary(
-                        {
-                            "PlaybackStatus": props["PlaybackStatus"],
-                            "Metadata": props["Metadata"],
-                            "Shuffle": props["Shuffle"],
-                            "LoopStatus": props["LoopStatus"],
-                        },
-                        signature="sv",
+                snap = self._bridge._snapshot
+                track = snap.get("track") or {}
+                sig = {
+                    "PlaybackStatus": str(props["PlaybackStatus"]),
+                    "Metadata": (
+                        str(track.get("path") or ""),
+                        str(track.get("title") or ""),
+                        str(track.get("artist") or ""),
+                        int(float(snap.get("duration") or 0)),
                     ),
-                    dbus.Array([], signature="s"),
-                )
+                    "Shuffle": bool(snap.get("shuffle")),
+                    "LoopStatus": str(props["LoopStatus"]),
+                    "Rate": float(snap.get("speed") or 1.0),
+                    "Volume": round(_db_to_mpris_vol(float(snap.get("volume") or 0.0)), 3),
+                }
+                changed: dict[str, Any] = {}
+                for k, v in sig.items():
+                    if self._bridge._last_emitted.get(k) != v:
+                        changed[k] = props[k]
+                if changed:
+                    self._bridge._last_emitted = sig
+                    self.PropertiesChanged(
+                        IFACE_PLAYER,
+                        dbus.Dictionary(changed, signature="sv"),
+                        dbus.Array([], signature="s"),
+                    )
+            except Exception:
+                pass
+            return False
+
+        def emit_seeked(self, pos_us: int) -> bool:
+            try:
+                self.Seeked(dbus.Int64(pos_us))
             except Exception:
                 pass
             return False
 
         @dbus.service.signal(IFACE_PROPS, signature="sa{sv}as")
         def PropertiesChanged(self, interface_name: str, changed: Any, invalidated: Any) -> None:
+            pass
+
+        @dbus.service.signal(IFACE_PLAYER, signature="x")
+        def Seeked(self, position: int) -> None:
             pass
 
         @dbus.service.method(IFACE_PROPS, in_signature="ss", out_signature="v")
@@ -158,7 +214,12 @@ if _HAS_DBUS:
 
         @dbus.service.method(IFACE_PROPS, in_signature="ssv")
         def Set(self, iface: str, prop: str, value: Any) -> None:
-            pass
+            if iface != IFACE_PLAYER:
+                return
+            if prop == "Volume" and "set_volume_db" in self._bridge._callbacks:
+                self._bridge._callbacks["set_volume_db"](_mpris_vol_to_db(float(value)))
+            elif prop == "Rate" and "set_speed" in self._bridge._callbacks:
+                self._bridge._callbacks["set_speed"](float(value))
 
         @dbus.service.method(IFACE_PLAYER)
         def PlayPause(self) -> None:
@@ -187,3 +248,9 @@ if _HAS_DBUS:
         @dbus.service.method(IFACE_PLAYER, in_signature="x")
         def Seek(self, offset_us: int) -> None:
             self._bridge._callbacks["seek"](float(offset_us) / 1_000_000.0)
+
+        @dbus.service.method(IFACE_PLAYER, in_signature="ox")
+        def SetPosition(self, _track_id: Any, position_us: int) -> None:
+            cb = self._bridge._callbacks.get("seek_abs")
+            if cb:
+                cb(max(0.0, float(position_us) / 1_000_000.0))
