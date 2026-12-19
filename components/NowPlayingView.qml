@@ -311,17 +311,14 @@ Item {
       visible: root.online && !!(root.service && root.service.track)
       spacing: Style.space(2)
 
-      PanelSlider {
+      ProgressSlider {
         width: parent.width
         visible: !root.live && (root.service ? root.service.seekable : false)
-        minimum: 0
         maximum: Math.max(1, root.duration)
-        step: 1
         enabled: root.service ? root.service.seekable : false
-        value: dragging ? scrubValue : root.position
-        property real scrubValue: 0
-        onMoved: function(value) { scrubValue = value; if (root.service) root.service.scrubPreview(value) }
-        onReleased: function(value) { scrubValue = value; if (root.service) root.service.seekTo(value) }
+        value: root.position
+        onScrub: function(value) { if (root.service) root.service.scrubPreview(value) }
+        onSeek: function(value) { if (root.service) root.service.seekTo(value) }
       }
 
       Text {

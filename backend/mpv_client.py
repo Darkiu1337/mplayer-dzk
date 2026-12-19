@@ -110,7 +110,7 @@ class MpvClient:
         self,
         on_state_change: Callable[[], None],
         on_eof: Callable[[], None],
-        on_position_sync: Callable[[float, bool], None] | None = None,
+        on_position_sync: Callable[[float, bool, int], None] | None = None,
         on_stream_error: Callable[[str], None] | None = None,
     ) -> None:
         self._on_state_change = on_state_change
@@ -135,6 +135,7 @@ class MpvClient:
         self._last_emitted_mono: float = 0.0
         self._sync_next_pos: bool = False
         self._awaiting_audio_advance: bool = False
+        self.epoch: int = 0  # increments on every track load/stop; tags position events
 
         self.duration: float = 0.0
         self.seekable: bool = False
@@ -392,11 +393,14 @@ class MpvClient:
             name = msg.get("name")
             val = msg.get("data")
             notify_state = False
-            pos_sync: tuple[float, bool] | None = None
+            pos_sync: tuple[float, bool, int] | None = None
 
             with self._lock:
                 if name == "time-pos":
-                    if val is not None:
+                    # Ignore time-pos updates while a new file is loading or while a
+                    # seek is in flight: mpv can still deliver queued events from the
+                    # old playback position, which must never overwrite the reset clock.
+                    if val is not None and not self._loading and not self.seeking:
                         new_pos = max(0.0, float(val))
                         prev_pos = self._pos_value
                         self._pos_value = new_pos
@@ -413,12 +417,12 @@ class MpvClient:
                                     self._awaiting_audio_advance = True
                                 self._last_emitted_pos = new_pos
                                 self._last_emitted_mono = now
-                                pos_sync = (new_pos, True)
+                                pos_sync = (new_pos, True, self.epoch)
                             elif self._awaiting_audio_advance and new_pos > prev_pos + 0.005:
                                 self._awaiting_audio_advance = False
                                 self._last_emitted_pos = new_pos
                                 self._last_emitted_mono = now
-                                pos_sync = (new_pos, True)
+                                pos_sync = (new_pos, True, self.epoch)
                             else:
                                 # Drift detection vs what QML currently interpolates!
                                 age = now - self._last_emitted_mono if self._last_emitted_mono > 0 else 99.0
@@ -427,7 +431,7 @@ class MpvClient:
                                 if drift >= 0.045 or age >= 1.0:
                                     self._last_emitted_pos = new_pos
                                     self._last_emitted_mono = now
-                                    pos_sync = (new_pos, drift >= 0.35)
+                                    pos_sync = (new_pos, drift >= 0.35, self.epoch)
 
                 elif name == "duration":
                     if val is not None and float(val) > 0:
@@ -509,7 +513,7 @@ class MpvClient:
             if notify_state:
                 self._on_state_change()
             elif pos_sync is not None and self._on_position_sync is not None:
-                self._on_position_sync(pos_sync[0], pos_sync[1])
+                self._on_position_sync(pos_sync[0], pos_sync[1], pos_sync[2])
 
         elif event == "playback-restart":
             # Exact moment audio begins/resumes after load or seek!
@@ -578,6 +582,7 @@ class MpvClient:
     def prepare_load(self) -> None:
         """Silence previous audio cleanly while resolving the next track without touching pause."""
         with self._lock:
+            self.epoch += 1
             self._loading = True
             self._user_paused = False
             self.core_idle = True
@@ -595,6 +600,7 @@ class MpvClient:
     def load_url(self, media_url: str, http_headers: dict[str, str] | None = None) -> None:
         self.ensure_started()
         with self._lock:
+            self.epoch += 1
             self._loading = True
             self._user_paused = False
             self.core_idle = True
@@ -627,6 +633,7 @@ class MpvClient:
 
     def stop(self) -> None:
         with self._lock:
+            self.epoch += 1
             self._loading = False
             self._user_paused = False
             self.state = "stopped"

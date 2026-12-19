@@ -55,7 +55,7 @@ BarWidget {
   readonly property bool hideWhenIdle: setting("hideWhenIdle", false) === true
   readonly property string primaryClick: setting("primaryClick", "playPause")
   readonly property string scrollAction: setting("scrollAction", "volume")
-  readonly property int volumeStep: Math.max(1, Number(setting("volumeStep", 3)))
+  readonly property int volumeStep: Math.max(1, Number(setting("volumeStep", 1)))
   readonly property int panelWidth: Math.max(360, Number(setting("panelWidth", 480)))
 
   readonly property color foreground: bar ? bar.barForeground : Commons.Color.foreground

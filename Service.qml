@@ -82,6 +82,22 @@ Item {
   property real _slewRate: 1.0
   property double _slewEndAt: 0
   property bool scrubbing: false
+  property int _playbackEpoch: -1
+  property bool _trackSwitchPending: false
+
+  function resetTimeline() {
+    _posBase = 0
+    _posAt = Date.now()
+    _slewRate = 1.0
+    _slewEndAt = 0
+    position = 0
+  }
+
+  function beginTrackSwitch() {
+    _trackSwitchPending = true
+    trackSwitchTimeout.restart()
+    resetTimeline()
+  }
 
   function exactPosition(nowMs) {
     if (!playing || scrubbing || audioBuffering) return position
@@ -303,6 +319,11 @@ Item {
     if (!msg) return
 
     if (msg.event === "runtime.position" && msg.data) {
+      if (_trackSwitchPending) return
+      if (msg.data.epoch !== undefined && msg.data.epoch !== null) {
+        var eventEpoch = Number(msg.data.epoch)
+        if (_playbackEpoch >= 0 && eventEpoch !== _playbackEpoch) return
+      }
       if (!scrubbing && !_seekPending && msg.data.position !== undefined && msg.data.position !== null) {
         syncPosition(Number(msg.data.position), !!msg.data.hard)
       }
@@ -336,6 +357,7 @@ Item {
     var oldPath = track ? String(track.path || "") : ""
     var oldState = playbackState
     var wasBuffering = buffering
+    var oldEpoch = _playbackEpoch
 
     var oldDuration = duration
     snapshot = data
@@ -348,23 +370,38 @@ Item {
     oauthReady = data.oauth_ready !== undefined ? !!data.oauth_ready : oauthReady
     var newPath = track ? String(track.path || "") : ""
     var trackChanged = newPath !== oldPath
+    var epochChanged = false
+    if (data.epoch !== undefined && data.epoch !== null) {
+      var newEpoch = Number(data.epoch)
+      epochChanged = oldEpoch >= 0 && newEpoch !== oldEpoch
+      _playbackEpoch = newEpoch
+    }
+    if (_trackSwitchPending) {
+      _trackSwitchPending = false
+      trackSwitchTimeout.stop()
+    }
+    var timelineReset = trackChanged || epochChanged
 
     if (_seekPending) {
       var posArrived = data.position !== undefined && data.position !== null
       var nearTarget = posArrived && Math.abs(Number(data.position) - _seekTarget) <= 3.0
-      if (trackChanged || playbackState !== "playing" || (wasBuffering && !buffering) || (!buffering && nearTarget)) {
+      if (timelineReset || playbackState !== "playing" || (wasBuffering && !buffering) || (!buffering && nearTarget)) {
         _seekPending = false
         seekPendingTimeout.stop()
       }
     }
 
     if (!scrubbing) {
-      var hardSync = trackChanged || oldState !== playbackState || (wasBuffering && !buffering) || playbackState === "stopped"
-      if (data.position !== undefined && data.position !== null) {
+      var hardSync = timelineReset || oldState !== playbackState || (wasBuffering && !buffering) || playbackState === "stopped"
+      if (timelineReset) {
+        // New track or new backend playback epoch: always restart the timeline at 0
+        // so a delayed snapshot/position from the previous song can never leak in.
+        resetTimeline()
+      } else if (data.position !== undefined && data.position !== null) {
         if (!_seekPending) {
           syncPosition(Number(data.position), hardSync)
         }
-      } else if (trackChanged || playbackState === "stopped") {
+      } else if (playbackState === "stopped") {
         syncPosition(0, true)
       } else if (oldState !== playbackState || wasBuffering !== buffering) {
         syncPosition(exactPosition(), true)
@@ -465,8 +502,8 @@ Item {
   function play() { fire("play") }
   function pause() { fire("pause") }
   function stop() { fire("stop") }
-  function next() { fire("next") }
-  function previous() { fire("prev") }
+  function next() { beginTrackSwitch(); fire("next") }
+  function previous() { beginTrackSwitch(); fire("prev") }
 
   function toggleShuffle() {
     fire("shuffle", { name: "toggle" })
@@ -680,6 +717,7 @@ Item {
     var at = Number(value)
     if (!(at >= 0)) return
     index = at
+    beginTrackSwitch()
     fire("queue.play", { index: at })
   }
 
@@ -717,6 +755,7 @@ Item {
 
   function playTrack(value) {
     if (!value) return
+    beginTrackSwitch()
     if (Model.isPlaylistItem(value) && value.provider_meta && value.provider_meta.albumID) {
       fire("provider.load", {
         provider: searchProvider,
@@ -1278,6 +1317,13 @@ Item {
     interval: 1000
     repeat: false
     onTriggered: root.badge = ""
+  }
+
+  Timer {
+    id: trackSwitchTimeout
+    interval: 1500
+    repeat: false
+    onTriggered: root._trackSwitchPending = false
   }
 
   Timer {

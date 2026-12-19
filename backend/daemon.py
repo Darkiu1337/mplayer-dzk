@@ -275,6 +275,7 @@ class MusicDaemon:
                 "logical_track": track,
                 "position": round(pos, 3),
                 "duration": round(dur, 3),
+                "epoch": int(self._mpv.epoch),
                 "seekable": bool(self._mpv.seekable or (track and dur > 0)),
                 "volume": round(self._mpv.volume, 1),
                 "playlist": self._playlist_name,
@@ -308,12 +309,12 @@ class MusicDaemon:
         self._mpris.update(snap)
         self._write_json({"event": "runtime.state", "data": snap})
 
-    def _emit_position(self, pos: float, hard: bool) -> None:
+    def _emit_position(self, pos: float, hard: bool, epoch: int = 0) -> None:
         """Ultra-lightweight clock sync event that bypasses MPRIS and full snapshot rebuilds."""
         self._write_json(
             {
                 "event": "runtime.position",
-                "data": {"position": round(pos, 3), "hard": bool(hard)},
+                "data": {"position": round(pos, 3), "hard": bool(hard), "epoch": int(epoch)},
             }
         )
 
@@ -344,8 +345,6 @@ class MusicDaemon:
 
     def _play_track_obj(self, track: dict[str, Any], *, force_fresh_url: bool = False) -> None:
         path = str(track.get("path") or "")
-        cached_ready = (not force_fresh_url) and self._ytm.is_cached_stream(path)
-
         with self._state_lock:
             self._load_gen += 1
             gen = self._load_gen
@@ -353,13 +352,15 @@ class MusicDaemon:
             self._resolving = True
             self._current_used_cached_url = False
             self._stream_error = ""
+            if force_fresh_url:
+                self._retried_gen = gen
             self._mpv.position = 0.0
             self._mpv.duration = float(track.get("duration_secs") or 0)
-
-        # Silence any previous track cleanly when resolving an uncached track
-        # (never uses pause=True so no stale pause event can block the new track).
-        if not cached_ready and self._mpv.is_running():
-            self._mpv.prepare_load()
+            if self._mpv.is_running():
+                # Always stop the previous stream immediately on a track switch
+                # (including cached/prefetched streams) so no stale time-pos events
+                # from the old song can leak into the new track's timeline.
+                self._mpv.prepare_load()
 
         self._emit_state()
         self._save_state_async()
@@ -409,7 +410,6 @@ class MusicDaemon:
         with self._state_lock:
             if (
                 self._current_track
-                and self._current_used_cached_url
                 and self._retried_gen != self._load_gen
                 and not self._resolving
             ):
