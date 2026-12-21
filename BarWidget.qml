@@ -634,6 +634,7 @@ BarWidget {
           elide: staticElide ? Text.ElideRight : Text.ElideNone
 
           property var wordPixelSegs: []
+          property real wordSegTotalWidth: 0
           property real sungWidth: root.demo ? (lyricBox.rawTextWidth * root.demoLyricProgress) : 0
           property int _lastSyncedIdx: -2
           property string _lastSyncedText: ""
@@ -642,15 +643,16 @@ BarWidget {
             var segs = []
             if (!root.player || !root.player.lyrics || root.liveLyricIndex < 0 || root.liveLyricIndex >= root.player.lyrics.length) {
               wordPixelSegs = segs
+              wordSegTotalWidth = 0
               return
             }
             var line = root.player.lyrics[root.liveLyricIndex]
             if (!line || !line.words || line.words.length === 0) {
               wordPixelSegs = segs
+              wordSegTotalWidth = 0
               return
             }
             var prefix = ""
-            var rawW = lyricBox.rawTextWidth
             var startFallback = Number(line.start || 0)
             for (var i = 0; i < line.words.length; i++) {
               var w = line.words[i]
@@ -664,15 +666,9 @@ BarWidget {
               var we = Number(w.end || ws)
               segs.push({ start: ws, end: we, xStart: x0, xEnd: x1 })
             }
-            // Normalize final edge to exact measured rawTextWidth so 100% fills the entire line cleanly.
-            var measuredTotal = lyricFontMetrics.advanceWidth(prefix)
-            if (measuredTotal > 0 && rawW > 0) {
-              var scale = rawW / measuredTotal
-              for (var k = 0; k < segs.length; k++) {
-                segs[k].xStart *= scale
-                segs[k].xEnd *= scale
-              }
-            }
+            // Keep segments in lyricFontMetrics space so QML binding-order delays on
+            // lyricBox.rawTextWidth never stretch/compress word bounds to the previous line.
+            wordSegTotalWidth = lyricFontMetrics.advanceWidth(prefix)
             wordPixelSegs = segs
           }
 
@@ -696,7 +692,14 @@ BarWidget {
               ? Number(lines[idx + 1].start || 0)
               : (root.duration > Number(line.start || 0) ? root.duration : 0)
             var pos = root.player.exactPosition() + root.player.effectiveLyricsOffsetSec
-            var px = Model.linePixelSweep(line, wordPixelSegs, lyricBox.rawTextWidth, pos, nextStart, root.duration)
+            var rawW = lyricBox.rawTextWidth
+            var px = 0
+            if (wordPixelSegs && wordPixelSegs.length > 0 && wordSegTotalWidth > 0) {
+              var segPx = Model.linePixelSweep(line, wordPixelSegs, wordSegTotalWidth, pos, nextStart, root.duration)
+              px = rawW > 0 ? (segPx * rawW / wordSegTotalWidth) : segPx
+            } else {
+              px = Model.linePixelSweep(line, [], rawW, pos, nextStart, root.duration)
+            }
             sungWidth = px
 
             // Smooth singing-head-following scroll for overflowing lines so the
@@ -756,6 +759,12 @@ BarWidget {
             function onLiveLyricProgressChanged() {
               if (!lyricFrameAnim.running) barLyricText.updateLyricFrame(0)
             }
+          }
+
+          Connections {
+            target: root.player
+            ignoreUnknownSignals: true
+            function onLyricsChanged() { barLyricText.syncLyricAnim(true) }
           }
 
           onCanScrollChanged: {

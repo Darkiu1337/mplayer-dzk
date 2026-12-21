@@ -318,6 +318,7 @@ Item {
         enabled: root.service ? root.service.seekable : false
         value: root.position
         onScrub: function(value) { if (root.service) root.service.scrubPreview(value) }
+        onScrubCanceled: if (root.service) root.service.cancelScrub()
         onSeek: function(value) { if (root.service) root.service.seekTo(value) }
       }
 

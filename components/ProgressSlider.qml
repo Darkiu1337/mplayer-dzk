@@ -15,6 +15,7 @@ Item {
   property real scrubValue: 0
 
   signal scrub(real value)
+  signal scrubCanceled()
   signal seek(real value)
 
   readonly property real range: Math.max(0.0001, maximum)
@@ -104,8 +105,9 @@ Item {
       root.seek(root.scrubValue)
     }
     onCanceled: {
+      if (!root.dragging) return
       root.dragging = false
-      root.seek(root.scrubValue)
+      root.scrubCanceled()
     }
     onWheel: function(wheel) {
       if (!root.enabled) return

@@ -82,10 +82,13 @@ Item {
   property real _slewRate: 1.0
   property double _slewEndAt: 0
   property bool scrubbing: false
+  property real _preScrubPos: 0
+  property bool _hasPreScrubPos: false
   property int _playbackEpoch: -1
   property bool _trackSwitchPending: false
 
   function resetTimeline() {
+    _hasPreScrubPos = false
     _posBase = 0
     _posAt = Date.now()
     _slewRate = 1.0
@@ -393,10 +396,17 @@ Item {
 
     if (!scrubbing) {
       var hardSync = timelineReset || oldState !== playbackState || (wasBuffering && !buffering) || playbackState === "stopped"
-      if (timelineReset) {
-        // New track or new backend playback epoch: always restart the timeline at 0
-        // so a delayed snapshot/position from the previous song can never leak in.
+      if (trackChanged) {
+        // New track: always restart the timeline at 0 so a delayed
+        // snapshot/position from the previous song can never leak in.
         resetTimeline()
+      } else if (epochChanged) {
+        // Same-track retry/reload: keep resume position if backend supplied one.
+        if (data.position !== undefined && data.position !== null && Number(data.position) > 0) {
+          syncPosition(Number(data.position), true)
+        } else {
+          resetTimeline()
+        }
       } else if (data.position !== undefined && data.position !== null) {
         if (!_seekPending) {
           syncPosition(Number(data.position), hardSync)
@@ -529,6 +539,7 @@ Item {
     if (duration > 0) target = Math.min(duration, target)
     scrubPreview(target)
     scrubbing = false
+    _hasPreScrubPos = false
     syncPosition(target, true)
     _seekTarget = target
     _seekPending = true
@@ -540,6 +551,7 @@ Item {
     var target = Math.max(0, Number(seconds) || 0)
     if (duration > 0) target = Math.min(duration, target)
     scrubbing = false
+    _hasPreScrubPos = false
     syncPosition(target, true)
     _seekTarget = target
     _seekPending = true
@@ -548,8 +560,21 @@ Item {
   }
 
   function scrubPreview(seconds) {
+    if (!scrubbing) {
+      _preScrubPos = exactPosition()
+      _hasPreScrubPos = true
+    }
     scrubbing = true
     position = Math.max(0, Number(seconds) || 0)
+  }
+
+  function cancelScrub() {
+    if (!scrubbing) return
+    scrubbing = false
+    if (_hasPreScrubPos) {
+      _hasPreScrubPos = false
+      syncPosition(_preScrubPos, true)
+    }
   }
 
   property real _volumeTarget: 75

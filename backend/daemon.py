@@ -73,7 +73,7 @@ class MusicDaemon:
         self._resolving: bool = False
         self._load_gen: int = 0
         self._current_used_cached_url: bool = False
-        self._retried_gen: int = -1
+        self._retry_count: int = 0
         self._stream_error: str = ""
 
         # Persistent user library
@@ -343,8 +343,16 @@ class MusicDaemon:
                     duration=float(t.get("duration_secs") or 0),
                 )
 
-    def _play_track_obj(self, track: dict[str, Any], *, force_fresh_url: bool = False) -> None:
+    def _play_track_obj(
+        self,
+        track: dict[str, Any],
+        *,
+        force_fresh_url: bool = False,
+        start_pos: float = 0.0,
+        retry_attempt: int = 0,
+    ) -> None:
         path = str(track.get("path") or "")
+        resume_at = max(0.0, float(start_pos or 0.0))
         with self._state_lock:
             self._load_gen += 1
             gen = self._load_gen
@@ -352,24 +360,31 @@ class MusicDaemon:
             self._resolving = True
             self._current_used_cached_url = False
             self._stream_error = ""
-            if force_fresh_url:
-                self._retried_gen = gen
-            self._mpv.position = 0.0
-            self._mpv.duration = float(track.get("duration_secs") or 0)
+            self._retry_count = retry_attempt
+            self._mpv.position = resume_at
+            if not force_fresh_url or self._mpv.duration <= 0:
+                self._mpv.duration = float(track.get("duration_secs") or 0)
             if self._mpv.is_running():
                 # Always stop the previous stream immediately on a track switch
                 # (including cached/prefetched streams) so no stale time-pos events
                 # from the old song can leak into the new track's timeline.
-                self._mpv.prepare_load()
+                self._mpv.prepare_load(start_pos=resume_at)
 
         self._emit_state()
         self._save_state_async()
 
-        def _worker() -> None:
-            if force_fresh_url:
-                self._ytm.invalidate_url(path)
+        def _refresh_upstream() -> tuple[str, dict[str, str]] | None:
             try:
-                media_url, resolved_dur, http_headers, was_cached = self._ytm.resolve_stream_info(path)
+                new_url, _dur, new_hdrs, _cached = self._ytm.resolve_stream_info(path, force_fresh=True)
+                return new_url, new_hdrs
+            except Exception:
+                return None
+
+        def _worker() -> None:
+            try:
+                media_url, resolved_dur, http_headers, was_cached = self._ytm.resolve_stream_info(
+                    path, force_fresh=force_fresh_url
+                )
             except Exception as exc:
                 with self._state_lock:
                     if gen != self._load_gen:
@@ -389,8 +404,8 @@ class MusicDaemon:
                     if self._current_track is not None:
                         self._current_track["duration_secs"] = int(resolved_dur)
             try:
-                play_url = self._proxy.wrap(media_url, http_headers)
-                self._mpv.load_url(play_url)
+                play_url = self._proxy.wrap(media_url, http_headers, refresh_fn=_refresh_upstream)
+                self._mpv.load_url(play_url, start_pos=resume_at)
             except Exception as exc:
                 with self._state_lock:
                     if gen != self._load_gen:
@@ -399,24 +414,35 @@ class MusicDaemon:
                 self._emit_state()
                 return
 
-            self._record_history(track)
-            self._prefetch_neighbors()
+            if not force_fresh_url:
+                self._record_history(track)
+                self._prefetch_neighbors()
 
         self._fast_pool.submit(_worker)
 
     def _on_stream_error(self, err_text: str) -> None:
-        # Auto-retry once with a fresh yt-dlp URL if a cached stream URL expired/403'd.
+        # Auto-retry up to 2 times with a fresh yt-dlp URL, resuming at the
+        # interrupted/seeked position so byte-capped or expired URLs never
+        # silently cut the song or skip to the next track.
         retry_track: dict[str, Any] | None = None
+        resume_pos = 0.0
+        next_attempt = 0
         with self._state_lock:
-            if (
-                self._current_track
-                and self._retried_gen != self._load_gen
-                and not self._resolving
-            ):
-                self._retried_gen = self._load_gen
+            if self._current_track and self._retry_count < 2 and not self._resolving:
+                self._retry_count += 1
+                next_attempt = self._retry_count
                 retry_track = dict(self._current_track)
+                resume_pos = self._mpv.last_error_position()
+                dur = self._mpv.duration
+                if dur > 0 and resume_pos >= dur - 2.0:
+                    resume_pos = max(0.0, dur - 2.0)
         if retry_track is not None:
-            self._play_track_obj(retry_track, force_fresh_url=True)
+            self._play_track_obj(
+                retry_track,
+                force_fresh_url=True,
+                start_pos=resume_pos,
+                retry_attempt=next_attempt,
+            )
             return
         with self._state_lock:
             self._stream_error = err_text

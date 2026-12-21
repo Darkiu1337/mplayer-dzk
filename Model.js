@@ -330,15 +330,23 @@ function findActiveLyricIndex(lines, posSec) {
 // per-word pixel bounds [{start, end, xStart, xEnd}] when available.
 function linePixelSweep(line, wordPixelSegs, rawTextWidth, posSec, nextStart, trackDuration) {
   if (!line || !line.text || rawTextWidth <= 0) return 0
+  var ns = Number(nextStart || 0)
   if (wordPixelSegs && wordPixelSegs.length > 0) {
     var lastX = 0
     for (var i = 0; i < wordPixelSegs.length; i++) {
       var seg = wordPixelSegs[i]
-      if (posSec <= seg.start) {
+      var ws = Number(seg.start || 0)
+      var we = Number(seg.end || ws)
+      if (i + 1 < wordPixelSegs.length) {
+        var nextWs = Number(wordPixelSegs[i + 1].start || 0)
+        if (nextWs > ws && we > nextWs) we = nextWs
+      }
+      if (ns > ws && we > ns) we = ns
+      if (posSec <= ws) {
         return clamp(lastX, 0, rawTextWidth)
       }
-      if (seg.end > seg.start && posSec < seg.end) {
-        var frac = (posSec - seg.start) / (seg.end - seg.start)
+      if (we > ws && posSec < we) {
+        var frac = (posSec - ws) / (we - ws)
         return clamp(seg.xStart + (seg.xEnd - seg.xStart) * frac, 0, rawTextWidth)
       }
       lastX = seg.xEnd
@@ -351,11 +359,13 @@ function linePixelSweep(line, wordPixelSegs, rawTextWidth, posSec, nextStart, tr
 
 // Compute the exact 0..1 visual sweep fraction for a lyric line at posSec.
 // Uses real per-word/syllable timestamps when available, falls back to exact
-// Apple Music line end duration, and finally to a balanced vocal pace estimate.
+// Apple Music line end duration (clamped to nextStart to prevent reverb-tail
+// overlap lag), and finally to a balanced vocal pace estimate.
 function lineWordProgress(line, posSec, nextStart, trackDuration) {
   if (!line || !line.text) return 0
   var start = Number(line.start || 0)
   var end = Number(line.end || 0)
+  var ns = Number(nextStart || 0)
   var words = line.words
 
   if (words && words.length > 0) {
@@ -373,6 +383,11 @@ function lineWordProgress(line, posSec, nextStart, trackDuration) {
       for (var k = 0; k < words.length; k++) {
         var ws = Number(words[k].start || start)
         var we = Number(words[k].end || ws)
+        if (k + 1 < words.length) {
+          var nextWs = Number(words[k + 1].start || start)
+          if (nextWs > ws && we > nextWs) we = nextWs
+        }
+        if (ns > ws && we > ns) we = ns
         var wlen = lens[k]
         if (posSec <= ws) {
           return clamp(acc / totalLen, 0, 1)
@@ -388,14 +403,14 @@ function lineWordProgress(line, posSec, nextStart, trackDuration) {
   }
 
   if (end > start) {
-    var exactDur = Math.max(0.35, end - start)
+    var effEnd = (ns > start && end > ns) ? ns : end
+    var exactDur = Math.max(0.35, effEnd - start)
     return clamp((posSec - start) / exactDur, 0, 1)
   }
 
   var textLen = String(line.text).length
   var estimated = Math.max(1.0, textLen * 0.074)
   var singDur = estimated
-  var ns = Number(nextStart || 0)
   if (ns <= start && Number(trackDuration || 0) > start) ns = Number(trackDuration)
   if (ns > start) {
     var gap = ns - start

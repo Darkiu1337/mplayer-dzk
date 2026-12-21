@@ -17,11 +17,14 @@ from __future__ import annotations
 import http.server
 import re
 import secrets
+import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Callable
 
 from net import USER_AGENT, install_ipv4_preference
 
@@ -30,6 +33,23 @@ CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.I)
 
 FIRST_CHUNK_BYTES = 512 * 1024  # 512 KiB for snappy initial playback start
 NEXT_CHUNK_BYTES = 1024 * 1024  # 1 MiB steady-state finite chunks
+REFRESH_COOLDOWN_SECS = 2.0
+TRANSIENT_HTTP_CODES = (429, 500, 502, 503, 504)
+REFRESH_HTTP_CODES = (401, 403, 410)
+
+
+class _ClientDisconnected(Exception):
+    """Raised when mpv closes the local proxy socket."""
+
+
+@dataclass
+class _ProxyEntry:
+    url: str
+    headers: dict[str, str]
+    refresh_fn: Callable[[], tuple[str, dict[str, str]] | None] | None = None
+    refresh_lock: threading.Lock = field(default_factory=threading.Lock)
+    last_refresh_mono: float = 0.0
+    version: int = 0
 
 
 class _QuietThreadingHTTPServer(http.server.ThreadingHTTPServer):
@@ -72,11 +92,48 @@ class StreamProxy:
     def __init__(self, max_entries: int = 64) -> None:
         install_ipv4_preference()
         self._lock = threading.Lock()
-        self._entries: OrderedDict[str, tuple[str, dict[str, str]]] = OrderedDict()
+        self._entries: OrderedDict[str, _ProxyEntry] = OrderedDict()
         self._max_entries = max_entries
         self._server: _QuietThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._port: int = 0
+
+    def _log(self, msg: str) -> None:
+        try:
+            sys.stderr.write(f"[stream-proxy] {msg}\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    def _refresh_entry(
+        self, entry: _ProxyEntry, seen_version: int
+    ) -> tuple[str, dict[str, str], int] | None:
+        """Refresh an entry's upstream URL outside global lock with cooldown."""
+        if entry.refresh_fn is None:
+            return None
+        with entry.refresh_lock:
+            with self._lock:
+                if entry.version != seen_version:
+                    return entry.url, dict(entry.headers), entry.version
+                if (time.monotonic() - entry.last_refresh_mono) < REFRESH_COOLDOWN_SECS:
+                    return None
+                entry.last_refresh_mono = time.monotonic()
+            try:
+                refreshed = entry.refresh_fn()
+            except Exception as exc:
+                self._log(f"upstream refresh failed: {exc}")
+                return None
+            if not refreshed:
+                return None
+            new_url, new_headers = refreshed
+            if not new_url:
+                return None
+            with self._lock:
+                entry.url = new_url
+                entry.headers = dict(new_headers or {})
+                entry.version += 1
+                entry.last_refresh_mono = time.monotonic()
+                return entry.url, dict(entry.headers), entry.version
 
     def ensure_started(self) -> int:
         with self._lock:
@@ -108,6 +165,12 @@ class StreamProxy:
                     req = urllib.request.Request(upstream_url, headers=req_headers, method="GET")
                     return urllib.request.urlopen(req, timeout=15.0)
 
+                def _write_all(self, data: bytes) -> None:
+                    try:
+                        self.wfile.write(data)
+                    except OSError as exc:
+                        raise _ClientDisconnected() from exc
+
                 def _send_error_close(self, code: int) -> None:
                     try:
                         self.send_response(code)
@@ -127,7 +190,10 @@ class StreamProxy:
                     if entry is None:
                         self._send_error_close(404)
                         return
-                    upstream_url, base_headers = entry
+                    with proxy_ref._lock:
+                        upstream_url = entry.url
+                        base_headers = dict(entry.headers)
+                        entry_ver = entry.version
 
                     req_start, req_end, has_range = _parse_client_range(self.headers.get("Range"))
                     if head_only:
@@ -137,30 +203,49 @@ class StreamProxy:
                     else:
                         first_end = req_start + FIRST_CHUNK_BYTES - 1
 
-                    # Probe / open first finite range chunk (works on YouTube googlevideo AND standard HTTP!)
-                    try:
-                        resp = self._open_chunk(upstream_url, base_headers, req_start, first_end)
-                    except urllib.error.HTTPError as exc:
-                        # If upstream rejects Range (416 or non-rangeable radio returning 400/405),
-                        # retry plain GET only for non-403 errors.
-                        if exc.code in (400, 405, 501) and not head_only and req_start == 0:
-                            try:
-                                plain_hdrs = {
-                                    "User-Agent": base_headers.get("User-Agent") or USER_AGENT,
-                                    "Accept": "*/*",
-                                    "Accept-Encoding": "identity",
-                                }
-                                resp = urllib.request.urlopen(
-                                    urllib.request.Request(upstream_url, headers=plain_hdrs, method="GET"),
-                                    timeout=15.0,
-                                )
-                            except Exception:
+                    # Probe / open first finite range chunk (works on YouTube googlevideo AND standard HTTP).
+                    # If upstream rejects with 401/403/410, try refreshing the URL once before failing.
+                    resp = None
+                    for first_attempt in range(2):
+                        try:
+                            resp = self._open_chunk(upstream_url, base_headers, req_start, first_end)
+                            break
+                        except urllib.error.HTTPError as exc:
+                            if exc.code in REFRESH_HTTP_CODES and first_attempt == 0:
+                                refreshed = proxy_ref._refresh_entry(entry, entry_ver)
+                                if refreshed is not None:
+                                    upstream_url, base_headers, entry_ver = refreshed
+                                    continue
+                            # If upstream rejects Range (non-rangeable radio returning 400/405/501),
+                            # retry plain GET only for non-403 errors.
+                            if exc.code in (400, 405, 501) and not head_only and req_start == 0:
+                                try:
+                                    plain_hdrs = {
+                                        "User-Agent": base_headers.get("User-Agent") or USER_AGENT,
+                                        "Accept": "*/*",
+                                        "Accept-Encoding": "identity",
+                                    }
+                                    resp = urllib.request.urlopen(
+                                        urllib.request.Request(upstream_url, headers=plain_hdrs, method="GET"),
+                                        timeout=15.0,
+                                    )
+                                    break
+                                except Exception:
+                                    self._send_error_close(exc.code)
+                                    return
+                            else:
+                                proxy_ref._log(f"initial range {req_start}-{first_end} HTTP {exc.code}")
                                 self._send_error_close(exc.code)
                                 return
-                        else:
-                            self._send_error_close(exc.code)
+                        except Exception as exc:
+                            if first_attempt == 0:
+                                time.sleep(0.15)
+                                continue
+                            proxy_ref._log(f"initial range {req_start}-{first_end} failed: {exc}")
+                            self._send_error_close(502)
                             return
-                    except Exception:
+
+                    if resp is None:
                         self._send_error_close(502)
                         return
 
@@ -184,7 +269,7 @@ class StreamProxy:
                                     buf = resp.read(65536)
                                     if not buf:
                                         break
-                                    self.wfile.write(buf)
+                                    self._write_all(buf)
                                 return
 
                             # 206 Partial Content: parse total length and stream seamlessly in finite chunks
@@ -205,7 +290,7 @@ class StreamProxy:
                                         buf = resp.read(65536)
                                         if not buf:
                                             break
-                                        self.wfile.write(buf)
+                                        self._write_all(buf)
                                 return
 
                             if req_start >= total_len:
@@ -240,17 +325,31 @@ class StreamProxy:
                                     break
                                 if len(buf) > remaining:
                                     buf = buf[:remaining]
-                                self.wfile.write(buf)
+                                self._write_all(buf)
                                 sent += len(buf)
 
-                        # Stream remaining chunks in 1 MiB finite IPv4 Range requests (with 1 retry)
+                        # Stream remaining chunks in 1 MiB finite IPv4 Range requests.
+                        # On 401/403/410, refresh the upstream URL inline (only splicing if
+                        # total length matches to avoid mixing containers). On transient
+                        # network/5xx errors, retry with short backoff.
                         next_pos = req_start + sent
+                        refreshes_used = 0
                         while next_pos <= final_end:
                             chunk_end = min(final_end, next_pos + NEXT_CHUNK_BYTES - 1)
                             chunk_got = 0
-                            for attempt in range(2):
+                            chunk_refreshed = False
+                            attempt = 0
+                            while True:
+                                req_pos = next_pos + chunk_got
                                 try:
-                                    with self._open_chunk(upstream_url, base_headers, next_pos + chunk_got, chunk_end) as cresp:
+                                    with self._open_chunk(upstream_url, base_headers, req_pos, chunk_end) as cresp:
+                                        if cresp.status != 206:
+                                            raise RuntimeError(f"unexpected upstream status {cresp.status}")
+                                        c_start, _c_end, c_total = _parse_content_range(cresp.headers.get("Content-Range"))
+                                        if c_start != req_pos or (c_total is not None and c_total != total_len):
+                                            raise RuntimeError(
+                                                f"upstream range mismatch: got {c_start}/{c_total}, expected {req_pos}/{total_len}"
+                                            )
                                         while True:
                                             buf = cresp.read(65536)
                                             if not buf:
@@ -260,21 +359,40 @@ class StreamProxy:
                                                 break
                                             if len(buf) > remaining:
                                                 buf = buf[:remaining]
-                                            self.wfile.write(buf)
+                                            self._write_all(buf)
                                             chunk_got += len(buf)
                                     break
-                                except (BrokenPipeError, ConnectionResetError):
+                                except _ClientDisconnected:
+                                    raise
+                                except urllib.error.HTTPError as exc:
+                                    if exc.code in REFRESH_HTTP_CODES and not chunk_refreshed and refreshes_used < 2:
+                                        refreshed = proxy_ref._refresh_entry(entry, entry_ver)
+                                        if refreshed is not None:
+                                            upstream_url, base_headers, entry_ver = refreshed
+                                            chunk_refreshed = True
+                                            refreshes_used += 1
+                                            continue
+                                    if exc.code in TRANSIENT_HTTP_CODES and attempt < 2:
+                                        time.sleep(0.15 * (attempt + 1))
+                                        attempt += 1
+                                        continue
                                     raise
                                 except Exception:
-                                    if attempt == 1:
-                                        raise
+                                    if attempt < 2:
+                                        time.sleep(0.15 * (attempt + 1))
+                                        attempt += 1
+                                        continue
+                                    raise
                             if chunk_got == 0:
+                                proxy_ref._log(f"empty chunk at {next_pos}-{chunk_end}/{total_len}")
                                 break
                             next_pos += chunk_got
-                    except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                    except _ClientDisconnected:
                         pass
-                    except Exception:
+                    except (BrokenPipeError, ConnectionResetError):
                         pass
+                    except Exception as exc:
+                        proxy_ref._log(f"stream aborted at {req_start}-{req_end}: {exc}")
 
                 def do_GET(self) -> None:
                     self._serve(head_only=False)
@@ -289,14 +407,19 @@ class StreamProxy:
             self._thread.start()
             return self._port
 
-    def _get(self, token: str) -> tuple[str, dict[str, str]] | None:
+    def _get(self, token: str) -> _ProxyEntry | None:
         with self._lock:
             entry = self._entries.get(token)
             if entry is not None:
                 self._entries.move_to_end(token)
             return entry
 
-    def wrap(self, upstream_url: str, headers: dict[str, str] | None = None) -> str:
+    def wrap(
+        self,
+        upstream_url: str,
+        headers: dict[str, str] | None = None,
+        refresh_fn: Callable[[], tuple[str, dict[str, str]] | None] | None = None,
+    ) -> str:
         """Return a localhost proxy URL for HTTP(S) streams; pass local paths through untouched."""
         url = (upstream_url or "").strip()
         if not url.startswith(("http://", "https://")):
@@ -304,7 +427,11 @@ class StreamProxy:
         port = self.ensure_started()
         token = secrets.token_urlsafe(12)
         with self._lock:
-            self._entries[token] = (url, dict(headers or {}))
+            self._entries[token] = _ProxyEntry(
+                url=url,
+                headers=dict(headers or {}),
+                refresh_fn=refresh_fn,
+            )
             self._entries.move_to_end(token)
             while len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)

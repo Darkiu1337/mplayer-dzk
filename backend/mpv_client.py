@@ -151,6 +151,7 @@ class MpvClient:
         self._mpv_device_map: dict[str, str] = {}
         self._devices_list: list[dict[str, Any]] = []
         self._stream_error: str = ""
+        self._last_error_pos: float = 0.0
         self._loading: bool = False
         self._user_paused: bool = False
 
@@ -239,6 +240,8 @@ class MpvClient:
                 "--no-terminal",
                 "--audio-display=no",
                 "--ytdl=no",
+                "--audio-client-name=mplayer",
+                "--title=mplayer",
                 "--cache=yes",
                 "--hr-seek=yes",
                 "--demuxer-max-bytes=32MiB",
@@ -538,17 +541,29 @@ class MpvClient:
 
         elif event == "end-file":
             reason = str(msg.get("reason") or "")
+            premature = False
+            resume_pos = 0.0
             with self._lock:
                 loading = self._loading
+                cur_pos = self.current_position()
+                dur = self.duration
                 if reason != "stop":
                     self._loading = False
                     self._pos_mono = 0.0
-            if reason == "eof" and not loading:
+                if reason == "eof" and not loading and dur > 15.0:
+                    tol = min(5.0, max(2.0, dur * 0.05))
+                    if cur_pos < dur - tol:
+                        premature = True
+                        resume_pos = max(0.0, cur_pos)
+                elif reason == "error":
+                    resume_pos = max(0.0, cur_pos)
+            if reason == "eof" and not loading and not premature:
                 self._on_eof()
-            elif reason == "error":
-                err_text = str(msg.get("file_error") or "playback error")
+            elif premature or reason == "error":
+                err_text = "premature eof" if premature else str(msg.get("file_error") or "playback error")
                 with self._lock:
                     self._stream_error = err_text
+                    self._last_error_pos = resume_pos
                 if self._on_stream_error is not None:
                     self._on_stream_error(err_text)
                 else:
@@ -579,17 +594,22 @@ class MpvClient:
 
     # -------------------------------------------------------------- controls
 
-    def prepare_load(self) -> None:
+    def last_error_position(self) -> float:
+        with self._lock:
+            return max(0.0, float(self._last_error_pos))
+
+    def prepare_load(self, start_pos: float = 0.0) -> None:
         """Silence previous audio cleanly while resolving the next track without touching pause."""
+        start = max(0.0, float(start_pos or 0.0))
         with self._lock:
             self.epoch += 1
             self._loading = True
             self._user_paused = False
             self.core_idle = True
-            self._pos_value = 0.0
+            self._pos_value = start
             self._pos_mono = 0.0
             self._sync_next_pos = True
-            self._awaiting_audio_advance = True
+            self._awaiting_audio_advance = start < 0.05
             self.seeking = False
             self.paused_for_cache = False
             self._stream_error = ""
@@ -597,24 +617,30 @@ class MpvClient:
         if self.is_running():
             self._send_async(["stop"])
 
-    def load_url(self, media_url: str, http_headers: dict[str, str] | None = None) -> None:
+    def load_url(
+        self, media_url: str, http_headers: dict[str, str] | None = None, start_pos: float = 0.0
+    ) -> None:
         self.ensure_started()
+        start = max(0.0, float(start_pos or 0.0))
         with self._lock:
             self.epoch += 1
             self._loading = True
             self._user_paused = False
             self.core_idle = True
-            self._pos_value = 0.0
+            self._pos_value = start
             self._pos_mono = 0.0
             self._sync_next_pos = True
-            self._awaiting_audio_advance = True
+            self._awaiting_audio_advance = start < 0.05
             self.seeking = False
             self.paused_for_cache = False
             self._stream_error = ""
             self.state = "playing"
             self.idle_active = False
         self._send_async(["set_property", "pause", False])
-        self._send_async(["loadfile", media_url, "replace"])
+        if start > 0.5:
+            self._send_async(["loadfile", media_url, "replace", -1, {"start": f"{start:.3f}"}])
+        else:
+            self._send_async(["loadfile", media_url, "replace"])
         self._on_state_change()
 
     def set_pause(self, paused: bool) -> None:
