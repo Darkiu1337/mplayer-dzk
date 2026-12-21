@@ -157,7 +157,7 @@ class AudioFocusMonitor:
         get_own_pid: Callable[[], int | None],
         mpris_pause_delay: float = 0.2,
         audio_pause_delay: float = 0.45,
-        resume_delay: float = 1.0,
+        resume_delay: float = 0.25,
     ) -> None:
         self._on_focus_lost = on_focus_lost
         self._on_focus_gained = on_focus_gained
@@ -421,11 +421,11 @@ class AudioFocusMonitor:
                 if self._audio_dirty and self._use_audio_locked():
                     # Coalesce rapid bursts of PipeWire sink-input events into one query.
                     elapsed = now - self._audio_dirty_at
-                    if elapsed >= 0.06:
+                    if elapsed >= 0.03:
                         self._audio_dirty = False
                         should_query_audio = True
                     else:
-                        wait_sec = max(0.01, 0.06 - elapsed)
+                        wait_sec = max(0.01, 0.03 - elapsed)
 
             if should_query_audio:
                 active_audio = self._query_audio_active()
