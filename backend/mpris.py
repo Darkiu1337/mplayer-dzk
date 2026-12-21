@@ -31,15 +31,24 @@ def _mpris_vol_to_pct(vol: float) -> float:
 
 
 class MprisBridge:
-    """Publishes playback state on D-Bus MPRIS2 when python-dbus + PyGObject are available."""
+    """Publishes playback state on D-Bus MPRIS2 and watches external MPRIS players."""
 
-    def __init__(self, callbacks: dict[str, Callable[..., Any]]) -> None:
+    def __init__(
+        self,
+        callbacks: dict[str, Callable[..., Any]],
+        on_external_mpris_changed: Callable[[dict[str, str]], None] | None = None,
+    ) -> None:
         self._callbacks = callbacks
+        self._on_external_changed = on_external_mpris_changed
+        self._watch_external = True
+        self._bus: Any = None
         self._obj: Any = None
         self._loop: Any = None
         self._thread: threading.Thread | None = None
         self._snapshot: dict[str, Any] = {}
         self._last_emitted: dict[str, Any] = {}
+        self._identity_cache: dict[str, str] = {}
+        self._scan_scheduled = False
         if _HAS_DBUS:
             self._start()
 
@@ -48,16 +57,119 @@ class MprisBridge:
             try:
                 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
                 bus = dbus.SessionBus()
+                self._bus = bus
                 bus_name = dbus.service.BusName(MPRIS_BUS_NAME, bus=bus)
                 self._obj = _MprisObject(bus_name, self)
+                if self._on_external_changed is not None:
+                    self._install_external_watchers(bus)
                 self._loop = GLib.MainLoop()
+                if self._on_external_changed is not None and self._watch_external:
+                    self._schedule_external_scan()
                 self._loop.run()
             except Exception:
+                self._bus = None
                 self._obj = None
                 self._loop = None
 
         self._thread = threading.Thread(target=_run, daemon=True, name="mpris")
         self._thread.start()
+
+    def set_watch_external(self, enabled: bool) -> None:
+        self._watch_external = bool(enabled)
+        if not self._watch_external and self._on_external_changed is not None:
+            try:
+                self._on_external_changed({})
+            except Exception:
+                pass
+        elif self._watch_external and self._loop and self._bus:
+            self._schedule_external_scan()
+
+    def _install_external_watchers(self, bus: Any) -> None:
+        bus.add_signal_receiver(
+            self._on_props_changed,
+            signal_name="PropertiesChanged",
+            dbus_interface=IFACE_PROPS,
+            path=MPRIS_PATH,
+            sender_keyword="sender",
+        )
+        bus.add_signal_receiver(
+            self._on_name_owner_changed,
+            signal_name="NameOwnerChanged",
+            dbus_interface="org.freedesktop.DBus",
+            path="/org/freedesktop/DBus",
+        )
+
+    def _on_props_changed(self, iface: Any, changed: Any, _invalidated: Any, sender: Any = None) -> None:
+        if not self._watch_external or str(iface) != IFACE_PLAYER:
+            return
+        if "PlaybackStatus" not in changed:
+            return
+        self._schedule_external_scan()
+
+    def _on_name_owner_changed(self, name: Any, _old_owner: Any, _new_owner: Any) -> None:
+        if not self._watch_external:
+            return
+        s = str(name)
+        if not s.startswith("org.mpris.MediaPlayer2.") or s == MPRIS_BUS_NAME:
+            return
+        self._identity_cache.pop(s, None)
+        self._schedule_external_scan()
+
+    def _schedule_external_scan(self) -> None:
+        if not self._loop or self._scan_scheduled:
+            return
+        self._scan_scheduled = True
+        try:
+            GLib.idle_add(self._scan_external_players)
+        except Exception:
+            self._scan_scheduled = False
+
+    def _friendly_identity(self, bus: Any, name: str) -> str:
+        cached = self._identity_cache.get(name)
+        if cached:
+            return cached
+        fallback = name.removeprefix("org.mpris.MediaPlayer2.").split(".instance")[0]
+        try:
+            proxy = bus.get_object(name, MPRIS_PATH, introspect=False)
+            props = dbus.Interface(proxy, IFACE_PROPS)
+            ident = str(props.Get(IFACE_ROOT, "Identity", timeout=0.3) or "").strip()
+            if ident:
+                self._identity_cache[name] = ident
+                return ident
+        except Exception:
+            pass
+        return fallback or name
+
+    def _scan_external_players(self) -> bool:
+        self._scan_scheduled = False
+        cb = self._on_external_changed
+        bus = self._bus
+        if cb is None or bus is None:
+            return False
+        if not self._watch_external:
+            return False
+        playing: dict[str, str] = {}
+        try:
+            names = bus.list_names()
+            for raw_name in names:
+                name = str(raw_name)
+                if not name.startswith("org.mpris.MediaPlayer2.") or name == MPRIS_BUS_NAME:
+                    continue
+                try:
+                    proxy = bus.get_object(name, MPRIS_PATH, introspect=False)
+                    props = dbus.Interface(proxy, IFACE_PROPS)
+                    status = str(props.Get(IFACE_PLAYER, "PlaybackStatus", timeout=0.3) or "")
+                    if status == "Playing":
+                        playing[name] = self._friendly_identity(bus, name)
+                except Exception:
+                    continue
+        except Exception:
+            return False
+        try:
+            cb(playing)
+        except Exception:
+            pass
+        return False
 
     def update(self, snapshot: dict[str, Any]) -> None:
         self._snapshot = snapshot

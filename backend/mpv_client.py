@@ -198,6 +198,12 @@ class MpvClient:
         with self._lock:
             return self._proc is not None and self._proc.poll() is None and self._sock is not None
 
+    def process_pid(self) -> int | None:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return int(self._proc.pid)
+            return None
+
     def _sink_exists(self, norm_name: str) -> bool:
         pactl = shutil.which("pactl")
         if not pactl or not norm_name:

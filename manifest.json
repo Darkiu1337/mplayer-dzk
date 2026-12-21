@@ -36,7 +36,11 @@
       "volumeStep": 1,
       "defaultProvider": "ytmusic",
       "panelWidth": 480,
-      "showAlbumArt": true
+      "showAlbumArt": true,
+      "autoPauseOnOtherMedia": true,
+      "autoResumeAfterMedia": true,
+      "focusMode": "hybrid",
+      "focusIgnoreApps": ""
     },
     "schema": [
       {
@@ -168,6 +172,35 @@
         "label": "Album art",
         "description": "Show cover art in the panel when the track provides it.",
         "defaultValue": true
+      },
+      {
+        "key": "autoPauseOnOtherMedia",
+        "type": "boolean",
+        "label": "Auto-pause on other media",
+        "description": "Automatically pause music when another app plays media or audio.",
+        "defaultValue": true
+      },
+      {
+        "key": "autoResumeAfterMedia",
+        "type": "boolean",
+        "label": "Auto-resume after media",
+        "description": "Automatically resume music after the other media stops (only if paused automatically).",
+        "defaultValue": true
+      },
+      {
+        "key": "focusMode",
+        "type": "enum",
+        "label": "Other media detection",
+        "description": "Detect other media via MPRIS and audio streams (hybrid), MPRIS only, or audio streams only.",
+        "options": ["hybrid", "mpris", "audio"],
+        "defaultValue": "hybrid"
+      },
+      {
+        "key": "focusIgnoreApps",
+        "type": "string",
+        "label": "Ignored apps (focus)",
+        "description": "Comma-separated app names to ignore for auto-pause (e.g. discord, steam).",
+        "defaultValue": ""
       }
     ]
   }

@@ -53,6 +53,10 @@ BarWidget {
   readonly property bool showProgress: setting("showProgress", true) === true
   readonly property bool showEqualizer: setting("showEqualizer", true) === true
   readonly property bool hideWhenIdle: setting("hideWhenIdle", false) === true
+  readonly property bool autoPauseOnOtherMedia: setting("autoPauseOnOtherMedia", true) === true
+  readonly property bool autoResumeAfterMedia: setting("autoResumeAfterMedia", true) === true
+  readonly property string focusMode: String(setting("focusMode", "hybrid"))
+  readonly property string focusIgnoreApps: String(setting("focusIgnoreApps", ""))
   readonly property string primaryClick: setting("primaryClick", "playPause")
   readonly property string scrollAction: setting("scrollAction", "volume")
   readonly property int volumeStep: Math.max(1, Number(setting("volumeStep", 1)))
@@ -142,6 +146,14 @@ BarWidget {
     player.defaultProvider = String(setting("defaultProvider", "ytmusic"))
     player.setBarLyricsEnabled(root.showBarLyrics)
     player.baseLyricsOffsetMs = root.lyricsOffsetMs
+    if (player.setFocusConfig) {
+      player.setFocusConfig(
+        root.autoPauseOnOtherMedia,
+        root.autoResumeAfterMedia,
+        root.focusMode,
+        root.focusIgnoreApps
+      )
+    }
     injectPanel()
   }
 
@@ -160,6 +172,10 @@ BarWidget {
   onPlayerChanged: applySettings()
   onShowBarLyricsChanged: if (player) player.setBarLyricsEnabled(showBarLyrics)
   onLyricsOffsetMsChanged: if (player) player.baseLyricsOffsetMs = lyricsOffsetMs
+  onAutoPauseOnOtherMediaChanged: if (player && player.setFocusConfig) player.setFocusConfig(autoPauseOnOtherMedia, autoResumeAfterMedia, focusMode, focusIgnoreApps)
+  onAutoResumeAfterMediaChanged: if (player && player.setFocusConfig) player.setFocusConfig(autoPauseOnOtherMedia, autoResumeAfterMedia, focusMode, focusIgnoreApps)
+  onFocusModeChanged: if (player && player.setFocusConfig) player.setFocusConfig(autoPauseOnOtherMedia, autoResumeAfterMedia, focusMode, focusIgnoreApps)
+  onFocusIgnoreAppsChanged: if (player && player.setFocusConfig) player.setFocusConfig(autoPauseOnOtherMedia, autoResumeAfterMedia, focusMode, focusIgnoreApps)
   Component.onCompleted: applySettings()
 
   TextMetrics {

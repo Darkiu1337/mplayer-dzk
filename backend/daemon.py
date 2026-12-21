@@ -23,6 +23,7 @@ from typing import Any
 # Ensure sibling modules resolve cleanly regardless of cwd.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from audio_focus import AudioFocusMonitor
 from lyrics import LyricsEngine
 from mpv_client import EQ_PRESETS, MpvClient, legacy_db_to_percent
 from mpris import MprisBridge
@@ -82,6 +83,18 @@ class MusicDaemon:
         self._history: list[dict[str, Any]] = []
         self._load_persisted()
 
+        # Android-style audio focus (pause when other media/audio plays)
+        self._focus_enabled: bool = True
+        self._focus_auto_resume: bool = True
+        self._focus_mode: str = "hybrid"
+        self._paused_by_focus: bool = False
+        self._focus_source: str = ""
+        self._focus = AudioFocusMonitor(
+            on_focus_lost=self._on_focus_lost,
+            on_focus_gained=self._on_focus_gained,
+            get_own_pid=self._mpv.process_pid,
+        )
+
         self._mpris = MprisBridge(
             {
                 "toggle": self.op_toggle,
@@ -95,8 +108,10 @@ class MusicDaemon:
                 "get_position": self._mpv.current_position,
                 "set_volume": self._mpris_set_volume,
                 "set_speed": self._mpris_set_speed,
-            }
+            },
+            on_external_mpris_changed=self._focus.update_mpris,
         )
+        self._focus.start()
 
     def _mpris_seek_rel(self, delta: float) -> None:
         self._mpv.seek_relative(delta)
@@ -291,6 +306,8 @@ class MusicDaemon:
                 "device": self._mpv.device,
                 "stream_error": err,
                 "oauth_ready": self._ytm.has_oauth(),
+                "paused_by_focus": self._paused_by_focus,
+                "focus_source": self._focus_source,
             }
         return snap
 
@@ -308,6 +325,51 @@ class MusicDaemon:
         self._mpv.mark_state_emitted(float(snap["position"]))
         self._mpris.update(snap)
         self._write_json({"event": "runtime.state", "data": snap})
+
+    def _on_focus_lost(self, source: str) -> None:
+        should_pause = False
+        with self._state_lock:
+            if self._focus_enabled and self._mpv.state == "playing" and not self._resolving:
+                self._paused_by_focus = True
+                self._focus_source = str(source or "Audio")
+                should_pause = True
+        if should_pause:
+            self._mpv.set_pause(True)
+            self._write_json(
+                {
+                    "event": "runtime.focus",
+                    "data": {"action": "paused", "source": str(source or "Audio")},
+                }
+            )
+
+    def _on_focus_gained(self) -> None:
+        should_resume = False
+        with self._state_lock:
+            if (
+                self._focus_enabled
+                and self._focus_auto_resume
+                and self._paused_by_focus
+                and self._mpv.state == "paused"
+            ):
+                self._paused_by_focus = False
+                self._focus_source = ""
+                should_resume = True
+            else:
+                self._paused_by_focus = False
+                self._focus_source = ""
+        if should_resume:
+            self._mpv.set_pause(False)
+            self._write_json(
+                {
+                    "event": "runtime.focus",
+                    "data": {"action": "resumed", "source": ""},
+                }
+            )
+
+    def _clear_focus_pause(self) -> None:
+        with self._state_lock:
+            self._paused_by_focus = False
+            self._focus_source = ""
 
     def _emit_position(self, pos: float, hard: bool, epoch: int = 0) -> None:
         """Ultra-lightweight clock sync event that bypasses MPRIS and full snapshot rebuilds."""
@@ -361,6 +423,9 @@ class MusicDaemon:
             self._current_used_cached_url = False
             self._stream_error = ""
             self._retry_count = retry_attempt
+            if not force_fresh_url:
+                self._paused_by_focus = False
+                self._focus_source = ""
             self._mpv.position = resume_at
             if not force_fresh_url or self._mpv.duration <= 0:
                 self._mpv.duration = float(track.get("duration_secs") or 0)
@@ -370,6 +435,8 @@ class MusicDaemon:
                 # from the old song can leak into the new track's timeline.
                 self._mpv.prepare_load(start_pos=resume_at)
 
+        if not force_fresh_url:
+            self._focus.mark_overridden()
         self._emit_state()
         self._save_state_async()
 
@@ -482,34 +549,49 @@ class MusicDaemon:
     # ------------------------------------------------------------ operations
 
     def op_toggle(self) -> None:
+        resuming = False
         with self._state_lock:
+            self._paused_by_focus = False
+            self._focus_source = ""
             st = self._mpv.state
             cur = self._current_track
             if st == "playing":
                 self._mpv.set_pause(True)
             elif st == "paused":
                 self._mpv.set_pause(False)
+                resuming = True
             elif cur:
                 self._play_track_obj(cur)
             elif self._queue:
                 self._index = max(0, self._index)
                 self._play_track_obj(self._queue[self._index])
+        if resuming:
+            self._focus.mark_overridden()
 
     def op_play(self) -> None:
+        resuming = False
         with self._state_lock:
+            self._paused_by_focus = False
+            self._focus_source = ""
             if self._mpv.state == "paused":
                 self._mpv.set_pause(False)
+                resuming = True
             elif self._mpv.state == "stopped" and self._current_track:
                 self._play_track_obj(self._current_track)
             elif self._mpv.state == "stopped" and self._queue:
                 self._index = max(0, self._index)
                 self._play_track_obj(self._queue[self._index])
+        if resuming:
+            self._focus.mark_overridden()
 
     def op_pause(self) -> None:
+        self._clear_focus_pause()
         self._mpv.set_pause(True)
 
     def op_stop(self) -> None:
         with self._state_lock:
+            self._paused_by_focus = False
+            self._focus_source = ""
             self._load_gen += 1
             self._resolving = False
         self._mpv.stop()
@@ -616,6 +698,32 @@ class MusicDaemon:
     def _handle_op(self, op: str, p: dict[str, Any]) -> dict[str, Any]:
         if op == "state.get":
             return {"snapshot": self.snapshot()}
+
+        if op == "focus.config":
+            with self._state_lock:
+                if "enabled" in p:
+                    self._focus_enabled = bool(p.get("enabled"))
+                if "auto_resume" in p:
+                    self._focus_auto_resume = bool(p.get("auto_resume"))
+                if "mode" in p:
+                    m = str(p.get("mode") or "hybrid").strip().lower()
+                    if m in ("hybrid", "mpris", "audio"):
+                        self._focus_mode = m
+                enabled = self._focus_enabled
+                mode = self._focus_mode
+                auto_resume = self._focus_auto_resume
+                if not enabled:
+                    self._paused_by_focus = False
+                    self._focus_source = ""
+            ignore_apps = p.get("ignore_apps")
+            self._mpris.set_watch_external(enabled and mode in ("hybrid", "mpris"))
+            self._focus.configure(enabled=enabled, mode=mode, ignore_apps=ignore_apps)
+            return {
+                "ok": True,
+                "enabled": enabled,
+                "auto_resume": auto_resume,
+                "mode": mode,
+            }
 
         if op == "deps.check":
             missing = [b for b in ("mpv", "yt-dlp", "ffmpeg") if not shutil.which(b)]
@@ -956,6 +1064,7 @@ class MusicDaemon:
             self.dispatch(msg.get("id"), op, msg.get("params") or {})
 
     def shutdown(self) -> None:
+        self._focus.stop()
         self._mpris.stop()
         self._mpv.stop_process()
         self._proxy.shutdown()

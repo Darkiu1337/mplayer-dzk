@@ -16,6 +16,10 @@ Item {
 
   property var shell: null
   property string defaultProvider: "ytmusic"
+  property bool autoPauseOnOtherMedia: true
+  property bool autoResumeAfterMedia: true
+  property string focusMode: "hybrid"
+  property string focusIgnoreApps: ""
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -342,6 +346,18 @@ Item {
         checkDependencies()
         requestProviders()
         requestDevices()
+        syncFocusConfig()
+      }
+      return
+    }
+
+    if (msg.event === "runtime.focus" && msg.data) {
+      var act = String(msg.data.action || "")
+      if (act === "paused") {
+        var src = Model.clean(String(msg.data.source || "")).trim()
+        flash(src !== "" ? strings.t("toast.focusPaused").arg(src) : strings.t("toast.focusPausedGeneric"))
+      } else if (act === "resumed") {
+        flash(strings.t("toast.focusResumed"))
       }
       return
     }
@@ -1094,6 +1110,34 @@ Item {
   }
 
   // ------------------------------------------------------------------ lyrics
+
+  function syncFocusConfig() {
+    if (!connected) return
+    fire("focus.config", {
+      enabled: root.autoPauseOnOtherMedia,
+      auto_resume: root.autoResumeAfterMedia,
+      mode: root.focusMode,
+      ignore_apps: root.focusIgnoreApps
+    })
+  }
+
+  function setFocusConfig(enabled, autoResume, mode, ignoreApps) {
+    var nextEnabled = !!enabled
+    var nextResume = !!autoResume
+    var nextMode = String(mode || "hybrid")
+    var nextIgnore = String(ignoreApps || "")
+    var changed = (
+      autoPauseOnOtherMedia !== nextEnabled
+      || autoResumeAfterMedia !== nextResume
+      || focusMode !== nextMode
+      || focusIgnoreApps !== nextIgnore
+    )
+    autoPauseOnOtherMedia = nextEnabled
+    autoResumeAfterMedia = nextResume
+    focusMode = nextMode
+    focusIgnoreApps = nextIgnore
+    if (changed) syncFocusConfig()
+  }
 
   function setBarLyricsEnabled(value) {
     var next = !!value

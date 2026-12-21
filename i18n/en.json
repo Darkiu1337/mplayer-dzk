@@ -91,6 +91,9 @@
   "toast.sleepDone": "Sleep timer: pausing.",
   "toast.starting": "Starting player…",
   "toast.device": "Output: %1",
+  "toast.focusPaused": "Paused for %1",
+  "toast.focusPausedGeneric": "Paused for other media",
+  "toast.focusResumed": "Resumed playback",
   "browse.playAll": "Play all",
   "toast.playingAll": "Loading the list…",
   "now.live": "LIVE"
