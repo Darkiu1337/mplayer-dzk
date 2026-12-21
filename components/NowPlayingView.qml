@@ -882,10 +882,19 @@ Item {
             required property var modelData
             required property int index
 
+            readonly property real liveSyncPos: root.position + (root.service ? root.service.effectiveLyricsOffsetSec : 0)
             readonly property bool isCurrent: root.lyricsSynced && index === root.activeLyric
             readonly property bool isPast: root.lyricsSynced && root.activeLyric >= 0 && index < root.activeLyric
+            // Keep overlapping word-synced vocal tails alive until their real end timestamp
+            // so trailing words aren't skipped when the next line starts mid-phrase.
+            readonly property bool isOverlappingTail: isPast
+              && !!(modelData.words && modelData.words.length > 0)
+              && Number(modelData.end || 0) > Number(modelData.start || 0)
+              && liveSyncPos < Number(modelData.end || 0)
+              && (Number(modelData.end || 0) - Number(modelData.start || 0)) <= 20.0
+            readonly property bool showWords: isCurrent || isOverlappingTail
             readonly property bool canSeek: root.lyricsSynced && !root.live && (root.service ? root.service.seekable : false)
-            readonly property bool hasRealWords: isCurrent && !!(modelData.words && modelData.words.length > 0)
+            readonly property bool hasRealWords: showWords && !!(modelData.words && modelData.words.length > 0)
             readonly property var timedWords: hasRealWords ? Model.groupSyllables(modelData.words) : []
             readonly property var fallbackWords: (isCurrent && !hasRealWords)
               ? String(modelData.text || "").split(/\s+/).filter(function(w) { return w !== "" })
@@ -900,12 +909,10 @@ Item {
             readonly property real sungChars: isCurrent && !hasRealWords && root.service
               ? (root.service.currentLyricProgress * totalChars)
               : 0
-            readonly property real syncPos: isCurrent
-              ? (root.position + (root.service ? root.service.effectiveLyricsOffsetSec : 0))
-              : 0
+            readonly property real syncPos: showWords ? liveSyncPos : 0
 
             width: lyricsList.width
-            height: (isCurrent && wordFlow.visible ? wordFlow.implicitHeight : lyricText.implicitHeight) + Style.space(6)
+            height: (showWords && wordFlow.visible ? wordFlow.implicitHeight : lyricText.implicitHeight) + Style.space(6)
 
             Rectangle {
               anchors.fill: parent
@@ -918,7 +925,7 @@ Item {
 
             Flow {
               id: wordFlow
-              visible: lyricLine.isCurrent && lyricLine.displayWords.length > 0
+              visible: lyricLine.showWords && lyricLine.displayWords.length > 0
               anchors.left: parent.left
               anchors.right: parent.right
               anchors.leftMargin: Style.space(6)
@@ -942,8 +949,8 @@ Item {
                     : (lyricLine.sungChars >= charOffset)
                   textFormat: Text.PlainText
                   text: lyricLine.hasRealWords ? String(modelData.text || "") : String(modelData || "")
-                  color: sung ? root.accent : root.foreground
-                  opacity: sung ? 1.0 : 0.45
+                  color: sung ? (lyricLine.isCurrent ? root.accent : root.foreground) : root.foreground
+                  opacity: sung ? (lyricLine.isCurrent ? 1.0 : 0.72) : (lyricLine.isCurrent ? 0.45 : 0.36)
                   font.family: Style.font.family
                   font.pixelSize: Style.font.body
                   font.bold: true

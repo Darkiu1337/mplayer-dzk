@@ -33,6 +33,7 @@ from net import APP_USER_AGENT, cache_dir, http_json
 
 LYRICSPLUS_BASE = "https://lyricsplus.binimum.org"
 LRCLIB_BASE = "https://lrclib.net"
+DEEZER_BASE = "https://api.deezer.com"
 SPONSORBLOCK_BASE = "https://sponsor.ajay.app"
 NETEASE_BASE = "https://music.163.com"
 
@@ -67,7 +68,13 @@ VIDEO_TAG_RE = re.compile(r"(?i)\b(?:official\s+(?:music\s+)?video|music\s+video
 VERSION_TAG_RE = re.compile(
     r"(?i)\b(live|remix|acoustic|slowed|sped\s*up|nightcore|radio\s*edit|extended|instrumental|karaoke)\b"
 )
-ARTIST_SPLIT_RE = re.compile(r"(?i)\s*(?:,|&|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bx\b|/)\s*")
+UNWANTED_VARIANT_TAGS = frozenset(
+    {"instrumental", "karaoke", "live", "acoustic", "slowed", "sped up", "nightcore"}
+)
+FEAT_PAREN_RE = re.compile(
+    r"(?i)[\[(]\s*(?:feat\.?|ft\.?|featuring|with)\s+([^)\]]+)[\])]"
+)
+ARTIST_SPLIT_RE = re.compile(r"(?i)\s*(?:,|&|\band\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bx\b|/)\s*")
 LRC_TIME_RE = re.compile(r"^\[(\d{2,}):(\d{2})(?:\.(\d{1,3}))?\]")
 LRC_OFFSET_RE = re.compile(r"(?i)^\[offset\s*:\s*([+-]?\d+)\]$")
 ENHANCED_WORD_RE = re.compile(r"<(\d{2,}):(\d{2})(?:\.(\d{1,3}))?>([^<]+)")
@@ -230,18 +237,184 @@ def _has_word_timestamps(lines: list[dict[str, Any]]) -> bool:
     return any(bool(l.get("words")) for l in lines)
 
 
-def _version_tags_conflict(raw_title: str, candidate_title: str) -> bool:
+def _version_tags_conflict(
+    raw_title: str,
+    candidate_title: str,
+    *,
+    allow_remix_when_feat_matches: bool = False,
+) -> bool:
     """Reject remix/live/acoustic/slowed/etc. mismatches between track and lyrics candidate."""
     want = extract_version_tags(raw_title) - {"video", "radio edit"}
     got = extract_version_tags(candidate_title) - {"video", "radio edit"}
+    if allow_remix_when_feat_matches:
+        want = want - {"remix"}
+        got = got - {"remix"}
     return want != got
 
 
+def _lookup_deezer_isrc(
+    raw_title: str,
+    clean_artist: str,
+    clean_title: str,
+    duration: float,
+    featured_artists: list[str] | None = None,
+) -> str:
+    """Resolve the exact recording ISRC via Deezer's free public search API."""
+    feat_list = list(featured_artists or [])
+    parts = [p for p in (clean_artist, clean_title, " ".join(feat_list)) if p]
+    q = " ".join(parts).strip()
+    if not q:
+        return ""
+    try:
+        status, data = http_json(
+            f"{DEEZER_BASE}/search",
+            params={"q": q, "limit": "8"},
+            headers={"User-Agent": APP_USER_AGENT},
+            timeout=4.5,
+        )
+    except Exception:
+        return ""
+    if status != 200 or not isinstance(data, dict):
+        return ""
+    items = data.get("data") or []
+    if not isinstance(items, list) or not items:
+        return ""
+
+    best_id = None
+    best_score = -1e9
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        tid = it.get("id")
+        if not tid:
+            continue
+        t_title = str(it.get("title") or "")
+        t_artist = str((it.get("artist") or {}).get("name") or "")
+        t_album = str((it.get("album") or {}).get("title") or "")
+        t_dur = float(it.get("duration") or 0)
+        hay = f"{t_title} {t_artist} {t_album}"
+
+        if not tokens_overlap(clean_title, t_title):
+            continue
+        if _has_unwanted_variant_tag(raw_title, t_title):
+            continue
+
+        score = 0.0
+        if feat_list:
+            matches = sum(1 for fa in feat_list if _text_mentions_artist(hay, fa))
+            if matches < len(feat_list):
+                continue
+            score += 60.0
+
+        if duration > 0 and t_dur > 0:
+            diff = abs(t_dur - duration)
+            if diff <= 1.5:
+                score += 80.0
+            elif diff <= 3.0:
+                score += 60.0
+            elif diff <= 5.0:
+                score += 30.0
+            else:
+                continue
+
+        if clean_artist and tokens_overlap(clean_artist, t_artist):
+            score += 20.0
+        if score > best_score:
+            best_score = score
+            best_id = tid
+
+    if not best_id:
+        return ""
+    try:
+        st2, detail = http_json(
+            f"{DEEZER_BASE}/track/{best_id}",
+            headers={"User-Agent": APP_USER_AGENT},
+            timeout=4.5,
+        )
+    except Exception:
+        return ""
+    if st2 != 200 or not isinstance(detail, dict):
+        return ""
+    return str(detail.get("isrc") or "").strip()
+
+
+def _normalize_plain(text: str) -> str:
+    """Lowercase alphanumeric-token normalization WITHOUT stripping parenthetical text."""
+    out: list[str] = []
+    last_space = True
+    for ch in (text or "").lower():
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "N"):
+            out.append(ch)
+            last_space = False
+        elif not last_space:
+            out.append(" ")
+            last_space = True
+    return "".join(out).strip()
+
+
+def extract_featured_artists(raw_title: str) -> list[str]:
+    """Extract normalized featured artist names from '(feat. X)' / '(with X)' in a track title."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in FEAT_PAREN_RE.finditer(raw_title or ""):
+        for part in ARTIST_SPLIT_RE.split(m.group(1)):
+            norm = _normalize_plain(part)
+            if len(norm) >= 2 and norm not in seen:
+                seen.add(norm)
+                found.append(norm)
+    return found
+
+
+def _text_mentions_artist(haystack: str, artist_norm: str) -> bool:
+    if not artist_norm:
+        return True
+    nh = f" {_normalize_plain(haystack)} "
+    return f" {artist_norm} " in nh
+
+
+def _has_unwanted_variant_tag(raw_title: str, candidate_title: str) -> bool:
+    want = extract_version_tags(raw_title)
+    got = extract_version_tags(candidate_title)
+    return bool((got & UNWANTED_VARIANT_TAGS) - want)
+
+
+def _lines_similarity_ratio(lines_a: list[dict[str, Any]], lines_b: list[dict[str, Any]]) -> float:
+    """Fraction of sampled lines from lines_a that appear monotonically in lines_b."""
+    if not lines_a or not lines_b:
+        return 0.0
+    sample = lines_a[: min(16, len(lines_a))]
+    checked = 0
+    matched = 0
+    cursor = 0
+    for la in sample:
+        na = normalize_compare(str(la.get("text") or ""))
+        if len(na) < 5:
+            continue
+        checked += 1
+        window_end = min(len(lines_b), cursor + 8)
+        for j in range(cursor, window_end):
+            nb = normalize_compare(str(lines_b[j].get("text") or ""))
+            if len(nb) < 5:
+                continue
+            if na == nb or na.startswith(nb) or nb.startswith(na):
+                matched += 1
+                cursor = j + 1
+                break
+    return (matched / checked) if checked > 0 else 0.0
+
+
 def _fetch_lyricsplus(
-    raw_title: str, clean_artist: str, clean_title: str, duration: float
-) -> tuple[list[dict[str, Any]], float]:
+    raw_title: str,
+    clean_artist: str,
+    clean_title: str,
+    duration: float,
+    *,
+    isrc: str = "",
+    featured_artists: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], float, dict[str, Any]]:
     if not clean_title:
-        return [], 0.0
+        return [], 0.0, {}
     params: dict[str, Any] = {
         "title": clean_title,
         "source": "apple,lyricsplus,musixmatch-word,musixmatch,spotify",
@@ -250,26 +423,36 @@ def _fetch_lyricsplus(
         params["artist"] = clean_artist
     if duration > 0:
         params["duration"] = str(int(round(duration)))
+    if isrc:
+        params["isrc"] = isrc
     try:
         status, payload = http_json(f"{LYRICSPLUS_BASE}/v2/lyrics/get", params=params, timeout=6.5)
     except Exception:
-        return [], 0.0
+        return [], 0.0, {}
     if status != 200 or not isinstance(payload, dict):
-        return [], 0.0
+        return [], 0.0, {}
 
     raw_lyrics = payload.get("lyrics") or []
     if not raw_lyrics:
-        return [], 0.0
+        return [], 0.0, {}
 
     meta = payload.get("metadata") or {}
     meta_title = str(meta.get("title") or "")
+    meta_artist = str(meta.get("artist") or "")
+    meta_hay = f"{meta_title} {meta_artist}"
+    feat_list = list(featured_artists or [])
+    feat_ok = bool(feat_list) and all(_text_mentions_artist(meta_hay, fa) for fa in feat_list)
     if meta_title:
         if not tokens_overlap(clean_title, meta_title):
-            return [], 0.0
-        if _version_tags_conflict(raw_title, meta_title):
-            return [], 0.0
-    if clean_artist and meta.get("artist") and not tokens_overlap(clean_artist, str(meta["artist"])):
-        return [], 0.0
+            return [], 0.0, {}
+        if _version_tags_conflict(
+            raw_title,
+            meta_title,
+            allow_remix_when_feat_matches=feat_ok,
+        ):
+            return [], 0.0, {}
+    if clean_artist and meta_artist and not tokens_overlap(clean_artist, meta_artist):
+        return [], 0.0, {}
 
     lp_type = str(payload.get("type") or "").lower()
     lines: list[dict[str, Any]] = []
@@ -302,10 +485,10 @@ def _fetch_lyricsplus(
         lines.append(item)
 
     if lp_type in ("none", "static") or not _has_synced_timestamps(lines):
-        return lines, -1.0
+        return lines, -1.0, meta
 
     master_dur = parse_total_duration(str(meta.get("totalDuration") or ""))
-    return lines, master_dur
+    return lines, master_dur, meta
 
 
 def _search_lrclib(query: str) -> list[dict[str, Any]]:
@@ -332,9 +515,11 @@ def _select_best_lrclib(
     clean_title: str,
     target_dur: float,
     force_intro_hint: bool = False,
+    featured_artists: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], float]:
     want_tags = extract_version_tags(raw_title)
     want_video = "video" in want_tags
+    feat_list = list(featured_artists or [])
     raw_title_l = raw_title.lower().strip()
     clean_title_l = clean_title.lower().strip()
     clean_artist_l = clean_artist.lower().strip()
@@ -378,7 +563,20 @@ def _select_best_lrclib(
 
             r_track = str(r.get("trackName") or "")
             r_artist = str(r.get("artistName") or "")
+            r_album = str(r.get("albumName") or "")
+            cand_meta = f"{r_track} {r_artist} {r_album}"
             cand_tags = extract_version_tags(r_track)
+
+            feat_matches = 0
+            if feat_list:
+                feat_matches = sum(1 for fa in feat_list if _text_mentions_artist(cand_meta, fa))
+                if feat_matches == len(feat_list):
+                    score += 65
+                elif feat_matches > 0:
+                    score += 35 * (feat_matches / len(feat_list))
+                else:
+                    score -= 40
+
             if want_video:
                 if "video" in cand_tags:
                     score += 45
@@ -393,7 +591,15 @@ def _select_best_lrclib(
                 if tag == "video":
                     continue
                 if tag not in want_tags:
-                    score -= 25
+                    if tag in UNWANTED_VARIANT_TAGS:
+                        # Strongly reject instrumental/karaoke/live/slowed/etc. when not requested.
+                        score -= 120
+                    elif tag == "remix" and feat_matches > 0:
+                        # YT Music often names official feature versions "Song (feat. X)"
+                        # while LRCLIB names the same track "Song (Remix) (feat. X)".
+                        continue
+                    else:
+                        score -= 25
 
             if likely_intro:
                 first_start = lines[0]["start"]
@@ -595,7 +801,7 @@ class LyricsEngine:
         self._max_cache = max_cache
         self._max_disk_cache = max_disk_cache
         self._neg_ttl = 60.0
-        self._disk_dir = cache_dir() / "lyrics_v2"
+        self._disk_dir = cache_dir() / "lyrics_v4"
         self._disk_dir.mkdir(parents=True, exist_ok=True)
         self._pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="lyrics")
 
@@ -749,18 +955,29 @@ class LyricsEngine:
 
         query = f"{aggr_artist} {aggr_title}".strip() or f"{raw_artist} {raw_title}".strip()
         want_tags = extract_version_tags(raw_title)
+        featured_artists = extract_featured_artists(raw_title)
+        feat_query = (
+            f"{aggr_artist} {aggr_title} {' '.join(featured_artists)}".strip()
+            if featured_artists
+            else ""
+        )
         tempo_altered = bool(want_tags & {"slowed", "sped up", "nightcore"})
         vid = extract_youtube_video_id(track_path)
 
-        # Fire LyricsPlus, LRCLIB, and SponsorBlock in parallel!
+        # Fire LyricsPlus, LRCLIB (+ feat query when applicable), and SponsorBlock in parallel!
         lp_fut = self._pool.submit(_fetch_lyricsplus, raw_title, smart_artist, smart_title, duration)
         lrc_fut = self._pool.submit(_search_lrclib, query)
+        lrc_feat_fut = (
+            self._pool.submit(_search_lrclib, feat_query)
+            if feat_query and feat_query != query
+            else None
+        )
         sb_fut = self._pool.submit(_fetch_sponsorblock_offtopic, vid) if vid else None
 
         plain_fallback: list[dict[str, Any]] = []
 
         # 1. LyricsPlus (Apple Music / Musixmatch word-synced)
-        lp_lines, master_dur = lp_fut.result()
+        lp_lines, master_dur, lp_meta = lp_fut.result()
         if lp_lines and master_dur < 0:
             plain_fallback = lp_lines
             lp_lines = []
@@ -771,9 +988,9 @@ class LyricsEngine:
             alt_title = aggr_title if (aggr_title and aggr_title != smart_title) else smart_title
             alt_artist = prim_artist if (prim_artist and prim_artist != smart_artist) else smart_artist
             if (alt_title != smart_title) or (alt_artist != smart_artist):
-                retry_lines, retry_dur = _fetch_lyricsplus(raw_title, alt_artist, alt_title, duration)
+                retry_lines, retry_dur, retry_meta = _fetch_lyricsplus(raw_title, alt_artist, alt_title, duration)
                 if retry_lines and retry_dur >= 0:
-                    lp_lines, master_dur = retry_lines, retry_dur
+                    lp_lines, master_dur, lp_meta = retry_lines, retry_dur, retry_meta
                 elif retry_lines and not plain_fallback:
                     plain_fallback = retry_lines
 
@@ -793,20 +1010,85 @@ class LyricsEngine:
             offtopic_total = sum(max(0.0, e - s) for s, e in segs)
             if 4.0 <= offtopic_total < duration * 0.6:
                 est_studio_dur = max(30.0, duration - offtopic_total)
-                mv_lines, mv_dur = _fetch_lyricsplus(raw_title, prim_artist or smart_artist, aggr_title or smart_title, est_studio_dur)
+                mv_lines, mv_dur, mv_meta = _fetch_lyricsplus(raw_title, prim_artist or smart_artist, aggr_title or smart_title, est_studio_dur)
                 if mv_lines and mv_dur >= 0 and (_has_word_timestamps(mv_lines) or not lp_lines):
-                    lp_lines, master_dur = mv_lines, mv_dur
+                    lp_lines, master_dur, lp_meta = mv_lines, mv_dur, mv_meta
 
         lrc_results: list[dict[str, Any]] | None = None
 
         def _get_lrc_results() -> list[dict[str, Any]]:
             nonlocal lrc_results
             if lrc_results is None:
-                lrc_results = lrc_fut.result()
+                merged: list[dict[str, Any]] = []
+                seen_ids: set[Any] = set()
+                for fut in (lrc_feat_fut, lrc_fut):
+                    if fut is None:
+                        continue
+                    for r in fut.result() or []:
+                        rid = r.get("id") or (r.get("trackName"), r.get("artistName"), r.get("duration"))
+                        if rid in seen_ids:
+                            continue
+                        seen_ids.add(rid)
+                        merged.append(r)
+                lrc_results = merged
             return lrc_results
 
         if lp_lines:
             dur_diff = abs(duration - master_dur) if (duration > 0 and master_dur > 0) else 0.0
+            # Variant guard: if the track title explicitly lists featured artist(s) (e.g.
+            # "Dracula (feat. JENNIE)") and LyricsPlus returned a solo version missing them:
+            # 1. Try Deezer ISRC -> LyricsPlus (?isrc=...) to recover official Apple Music
+            #    word-by-word lyrics for the exact variant.
+            # 2. Otherwise fall back to a matching featured-artist synced LRCLIB track when
+            #    duration or lyric content diverges.
+            if featured_artists:
+                lp_meta_hay = f"{lp_meta.get('title') or ''} {lp_meta.get('artist') or ''}"
+                missing_feat = [fa for fa in featured_artists if not _text_mentions_artist(lp_meta_hay, fa)]
+                if missing_feat:
+                    isrc = _lookup_deezer_isrc(raw_title, smart_artist, smart_title, duration, featured_artists)
+                    if isrc:
+                        isrc_lines, isrc_dur, isrc_meta = _fetch_lyricsplus(
+                            raw_title,
+                            smart_artist,
+                            smart_title,
+                            duration,
+                            isrc=isrc,
+                            featured_artists=featured_artists,
+                        )
+                        isrc_hay = f"{isrc_meta.get('title') or ''} {isrc_meta.get('artist') or ''}"
+                        if (
+                            isrc_lines
+                            and isrc_dur >= 0
+                            and all(_text_mentions_artist(isrc_hay, fa) for fa in featured_artists)
+                        ):
+                            return isrc_lines
+
+                    feat_cands = [
+                        r for r in _get_lrc_results()
+                        if r.get("syncedLyrics")
+                        and not _has_unwanted_variant_tag(raw_title, str(r.get("trackName") or ""))
+                        and all(
+                            _text_mentions_artist(
+                                f"{r.get('trackName') or ''} {r.get('artistName') or ''} {r.get('albumName') or ''}",
+                                fa,
+                            )
+                            for fa in featured_artists
+                        )
+                        and (duration <= 0 or (float(r.get("duration") or 0) > 0 and abs(float(r["duration"]) - duration) <= 4.0))
+                    ]
+                    if feat_cands:
+                        feat_lines, _feat_dur = _select_best_lrclib(
+                            feat_cands,
+                            raw_title,
+                            aggr_artist,
+                            aggr_title,
+                            duration,
+                            featured_artists=featured_artists,
+                        )
+                        if feat_lines and _has_synced_timestamps(feat_lines):
+                            if dur_diff >= 3.0 or _lines_similarity_ratio(lp_lines, feat_lines) < 0.65:
+                                return feat_lines
+
             if tempo_altered and dur_diff >= 4.0:
                 lp_lines = []
             elif dur_diff >= 4.0:
@@ -818,7 +1100,13 @@ class LyricsEngine:
                 exact_ref_lines: list[dict[str, Any]] = []
                 if exact:
                     exact_ref_lines, _ref_dur = _select_best_lrclib(
-                        exact, raw_title, aggr_artist, aggr_title, duration, force_intro_hint=True
+                        exact,
+                        raw_title,
+                        aggr_artist,
+                        aggr_title,
+                        duration,
+                        force_intro_hint=True,
+                        featured_artists=featured_artists,
                     )
                     if exact_ref_lines and _has_synced_timestamps(exact_ref_lines):
                         offset = compute_alignment_offset(lp_lines, exact_ref_lines)
@@ -858,7 +1146,14 @@ class LyricsEngine:
         # 2. LRCLIB fallback (already fetched in parallel!)
         lrc_list = _get_lrc_results()
         if lrc_list:
-            picked, _picked_dur = _select_best_lrclib(lrc_list, raw_title, aggr_artist, aggr_title, duration)
+            picked, _picked_dur = _select_best_lrclib(
+                lrc_list,
+                raw_title,
+                aggr_artist,
+                aggr_title,
+                duration,
+                featured_artists=featured_artists,
+            )
             if picked:
                 if _has_synced_timestamps(picked):
                     return picked
