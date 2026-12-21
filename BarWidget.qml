@@ -843,14 +843,19 @@ BarWidget {
   }
 
   // Progress line (when panel is closed) & dynamic active underline (when panel is open).
-  // Both stay pixel-centered and aligned directly underneath the song title box (infoBox),
-  // moving smoothly whenever the auto-hide controls or live lyrics resize the widget.
+  // The progress line aligns directly underneath the song title text (labelClip),
+  // stopping before the equalizer icon; the active underline spans infoBox.
+  // Both move smoothly whenever the auto-hide controls or live lyrics resize the widget.
   Item {
     id: progressBar
     visible: root.showProgress && root.duration > 0 && !root.verticalBar && !root.opened && (root.online || root.demo)
-    x: infoBox.visible ? (contentRow.x + infoBox.x + Style.space(3)) : contentRow.x
+    x: (infoBox.visible && root.hasLabel)
+      ? (contentRow.x + infoBox.x + infoRow.x + labelClip.x)
+      : (infoBox.visible ? (contentRow.x + infoBox.x + Style.space(3)) : contentRow.x)
     y: parent.height - height - Style.space(2)
-    width: infoBox.visible ? Math.max(0, infoBox.width - Style.space(6)) : contentRow.width
+    width: (infoBox.visible && root.hasLabel)
+      ? labelClip.width
+      : (infoBox.visible ? Math.max(0, infoBox.width - Style.space(6)) : contentRow.width)
     height: Math.max(1, Style.space(2))
 
     Rectangle {
