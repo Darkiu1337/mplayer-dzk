@@ -19,6 +19,9 @@ Panel {
   property int preferredWidth: 480
 
   property int tab: 0
+  property bool _queueLoaded: false
+  property bool _searchLoaded: false
+  property bool _browseLoaded: false
 
   readonly property var service: player
   readonly property bool online: service ? service.connected : false
@@ -26,16 +29,32 @@ Panel {
   readonly property bool viewTextEditing: !!(root.view && root.view.textEditing === true)
   readonly property color contentForeground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color contentAccent: Commons.Color.accent
+  readonly property string uiFont: "Adwaita Sans"
   readonly property string contentFont: bar ? bar.fontFamily : Style.font.family
+  readonly property int controlRadius: Math.max(Style.cornerRadius, 6)
+  readonly property int panelRadius: Math.max(Style.cornerRadius, 10)
+  readonly property bool isLightTheme: Util.luminance(Commons.Color.background) > 0.45
+  readonly property color secondaryForeground: Util.alpha(contentForeground, 0.72)
+  readonly property color surfaceElevated: Util.alpha(contentForeground, 0.085)
+  readonly property color surfaceRecessed: isLightTheme ? Util.alpha(contentForeground, 0.06) : Qt.rgba(0, 0, 0, 0.28)
+  readonly property color borderSubtle: Util.alpha(contentForeground, 0.11)
 
   Commons.Translations { id: panelStrings; directory: Qt.resolvedUrl("i18n") }
 
   function syncVisibility() {
     if (!service) return
+    service.panelVisible = root.opened
     service.setQueueVisible(root.opened && root.tab === 1)
   }
 
+  function ensureTabLoaded(index) {
+    if (index === 1) _queueLoaded = true
+    else if (index === 2) _searchLoaded = true
+    else if (index === 3) _browseLoaded = true
+  }
+
   function open() {
+    ensureTabLoaded(tab)
     controller.show()
     if (service) service.requestPanelData()
     syncVisibility()
@@ -83,11 +102,13 @@ Panel {
   onOpenedChanged: syncVisibility()
   onServiceChanged: syncVisibility()
   onTabChanged: {
+    ensureTabLoaded(tab)
     syncVisibility()
     if (tab === 2) Qt.callLater(focusSearch)
   }
   Component.onDestruction: {
     if (service) {
+      service.panelVisible = false
       service.setQueueVisible(false)
     }
   }
@@ -104,7 +125,7 @@ Panel {
     contentHeight: {
       if (root.tab !== 0) return panel.fittedContentHeight(Style.space(496))
       var content = root.view && root.view.implicitHeight > 0 ? root.view.implicitHeight : 0
-      return panel.fittedContentHeight(Math.max(Style.space(320), Math.min(Style.space(580), content + Style.space(52))))
+      return panel.fittedContentHeight(Math.max(Style.space(320), Math.min(Style.space(596), content + Style.space(56))))
     }
 
     content: PanelKeyCatcher {
@@ -115,18 +136,31 @@ Panel {
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchTab(direction) }
       onMoveRequested: function(dx, dy) {
-        if (tabLoader.item && tabLoader.item.moveCursor) tabLoader.item.moveCursor(dx, dy)
+        if (root.view && root.view.moveCursor) root.view.moveCursor(dx, dy)
       }
       onActivateRequested: function(modifiers) {
-        if (tabLoader.item && tabLoader.item.activate) tabLoader.item.activate(modifiers)
+        if (root.view && root.view.activate) root.view.activate(modifiers)
       }
-      onDeleteRequested: if (tabLoader.item && tabLoader.item.removeSelected) tabLoader.item.removeSelected()
+      onDeleteRequested: if (root.view && root.view.removeSelected) root.view.removeSelected()
       onReorderRequested: function(direction) {
-        if (tabLoader.item && tabLoader.item.reorder) tabLoader.item.reorder(direction)
+        if (root.view && root.view.reorder) root.view.reorder(direction)
       }
       onTextKey: function(text, modifiers) {
-        if (tabLoader.item && tabLoader.item.handleText) tabLoader.item.handleText(text, modifiers)
+        if (root.view && root.view.handleText) root.view.handleText(text, modifiers)
       }
+
+      readonly property Item currentTabItem: root.tab === 0 ? nowLoader.item
+        : root.tab === 1 ? queueLoader.item
+        : root.tab === 2 ? searchLoader.item
+        : browseLoader.item
+
+      onCurrentTabItemChanged: {
+        root.view = currentTabItem
+        if (root.tab === 2 && currentTabItem && currentTabItem.focusSearch) {
+          Qt.callLater(currentTabItem.focusSearch)
+        }
+      }
+      Component.onCompleted: root.view = currentTabItem
 
       Item {
         id: layout
@@ -139,39 +173,61 @@ Panel {
 
           Item {
             width: parent.width
-            height: Math.max(tabRow.implicitHeight, Style.space(28))
+            height: Math.max(tabTray.implicitHeight, Style.space(32))
 
-            Row {
-              id: tabRow
+            // Recessed segmented tab pill bar.
+            Rectangle {
+              id: tabTray
               anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
-              spacing: Style.space(3)
+              implicitWidth: tabRow.implicitWidth + Style.space(6)
+              implicitHeight: tabRow.implicitHeight + Style.space(6)
+              width: implicitWidth
+              height: implicitHeight
+              radius: root.controlRadius + Style.space(2)
+              color: root.surfaceRecessed
+              border.width: 1
+              border.color: root.borderSubtle
 
-              Repeater {
-                model: [
-                  { id: 0, label: panelStrings.t("panel.now"), glyph: "󰐊" },
-                  { id: 1, label: panelStrings.t("panel.queue"), glyph: "󰐑" },
-                  { id: 2, label: panelStrings.t("panel.search"), glyph: "󰍉" },
-                  { id: 3, label: panelStrings.t("panel.browse"), glyph: "󰲸" }
-                ]
+              Row {
+                id: tabRow
+                anchors.centerIn: parent
+                spacing: Style.space(2)
 
-                Button {
-                  required property var modelData
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: modelData.glyph + "  " + modelData.label
-                  selected: root.tab === modelData.id
-                  bordered: false
-                  focusable: false
-                  fontSize: Style.font.caption
-                  horizontalPadding: Style.space(7)
-                  verticalPadding: Style.space(4)
-                  onClicked: root.setTab(modelData.id)
+                Repeater {
+                  model: [
+                    { id: 0, label: panelStrings.t("panel.now"), glyph: "󰐊" },
+                    { id: 1, label: panelStrings.t("panel.queue"), glyph: "󰐑" },
+                    { id: 2, label: panelStrings.t("panel.search"), glyph: "󰍉" },
+                    { id: 3, label: panelStrings.t("panel.browse"), glyph: "󰲸" }
+                  ]
+
+                  Button {
+                    required property var modelData
+                    readonly property bool isCurrent: root.tab === modelData.id
+                    anchors.verticalCenter: parent.verticalCenter
+                    iconText: modelData.glyph
+                    text: modelData.label
+                    active: isCurrent
+                    bordered: false
+                    focusable: false
+                    radius: root.controlRadius
+                    foreground: isCurrent ? root.contentForeground : root.secondaryForeground
+                    accent: root.contentAccent
+                    background: isCurrent ? root.surfaceElevated : Util.alpha(root.contentForeground, 0)
+                    fontFamily: root.uiFont
+                    fontSize: Style.font.caption
+                    iconSize: Style.font.bodySmall
+                    horizontalPadding: Style.space(8)
+                    verticalPadding: Style.space(4)
+                    onClicked: root.setTab(modelData.id)
+                  }
                 }
               }
             }
 
             Text {
-              anchors.left: tabRow.right
+              anchors.left: tabTray.right
               anchors.leftMargin: Style.space(8)
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
@@ -179,7 +235,7 @@ Panel {
               textFormat: Text.PlainText
               text: root.service ? root.service.toast : ""
               color: root.contentAccent
-              font.family: root.contentFont
+              font.family: root.uiFont
               font.pixelSize: Style.font.caption
               horizontalAlignment: Text.AlignRight
               elide: Text.ElideRight
@@ -192,6 +248,9 @@ Panel {
               iconText: "󰑐"
               bordered: false
               focusable: false
+              radius: root.controlRadius
+              foreground: root.secondaryForeground
+              accent: root.contentAccent
               horizontalPadding: Style.space(6)
               verticalPadding: Style.space(4)
               tooltipText: panelStrings.t("panel.reconnect")
@@ -199,28 +258,52 @@ Panel {
             }
           }
 
-          Rectangle {
+          PanelSeparator {
             width: parent.width
-            height: 1
-            color: root.contentForeground
-            opacity: 0.12
+            foreground: root.contentForeground
+            strength: 0.11
           }
         }
 
-        Loader {
-          id: tabLoader
+        // Cached per-tab loaders preserve view state & scroll position across tab switches.
+        Item {
+          id: tabStack
           anchors.top: header.bottom
           anchors.topMargin: Style.space(10)
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.bottom: parent.bottom
-          sourceComponent: root.tab === 0 ? nowPlayingComponent
-            : root.tab === 1 ? queueComponent
-            : root.tab === 2 ? searchComponent
-            : browseComponent
-          onItemChanged: {
-            root.view = item
-            if (root.tab === 2 && item && item.focusSearch) Qt.callLater(item.focusSearch)
+
+          Loader {
+            id: nowLoader
+            anchors.fill: parent
+            active: true
+            visible: root.tab === 0
+            sourceComponent: nowPlayingComponent
+          }
+
+          Loader {
+            id: queueLoader
+            anchors.fill: parent
+            active: root._queueLoaded || root.tab === 1
+            visible: root.tab === 1
+            sourceComponent: queueComponent
+          }
+
+          Loader {
+            id: searchLoader
+            anchors.fill: parent
+            active: root._searchLoaded || root.tab === 2
+            visible: root.tab === 2
+            sourceComponent: searchComponent
+          }
+
+          Loader {
+            id: browseLoader
+            anchors.fill: parent
+            active: root._browseLoaded || root.tab === 3
+            visible: root.tab === 3
+            sourceComponent: browseComponent
           }
         }
       }
@@ -232,6 +315,7 @@ Panel {
     NowPlayingView {
       service: root.service
       strings: panelStrings
+      bar: root.bar
       foreground: root.contentForeground
       accent: root.contentAccent
       showAlbumArt: root.setting("showAlbumArt", true) === true

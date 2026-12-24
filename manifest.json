@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "mplayer-dzk",
   "name": "mplayer-dzk",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "dzk",
   "license": "MIT",
   "description": "Standalone Omarchy bar & panel music player for YouTube Music with live word-synced lyrics (powered by mpv + yt-dlp)",
@@ -90,7 +90,7 @@
         "min": 120,
         "max": 640,
         "step": 20,
-        "defaultValue": 180
+        "defaultValue": 380
       },
       {
         "key": "lyricsOffsetMs",

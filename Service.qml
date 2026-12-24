@@ -171,6 +171,7 @@ Item {
 
   property var searchResults: []
   property int searchTotal: 0
+  property bool searchHasMore: false
   property bool searching: false
   property string searchQuery: ""
   property string searchError: ""
@@ -195,7 +196,9 @@ Item {
   property bool lyricsLoading: false
   property string lyricsError: ""
   property bool lyricsVisible: false
+  property bool panelVisible: false
   property bool barLyricsEnabled: true
+  property bool barFrameClockActive: false
   property int baseLyricsOffsetMs: 100
   property real trackLyricsNudgeSec: 0
   property int _lyricsToken: 0
@@ -259,6 +262,7 @@ Item {
 
   property int _rpcSeq: 0
   property var _rpcPending: ({})
+  property int _retryDelayMs: 2000
 
   function sendRpc(operation, params, callback) {
     if (!backendProc.running) {
@@ -298,8 +302,10 @@ Item {
 
   function reconnect() {
     connected = false
+    _retryDelayMs = 2000
     if (backendProc.running) {
       backendProc.running = false
+      backendRetry.interval = 500
       backendRetry.restart()
     } else {
       ensureConnected()
@@ -340,6 +346,8 @@ Item {
     if (msg.event === "runtime.state" && msg.data) {
       var wasConnected = connected
       connected = true
+      _retryDelayMs = 2000
+      backendRetry.interval = 2000
       lastError = ""
       applySnapshot(msg.data)
       if (!wasConnected) {
@@ -354,7 +362,7 @@ Item {
     if (msg.event === "runtime.focus" && msg.data) {
       var act = String(msg.data.action || "")
       if (act === "paused") {
-        var src = Model.clean(String(msg.data.source || "")).trim()
+        var src = String(msg.data.source || "").trim()
         flash(src !== "" ? strings.t("toast.focusPaused").arg(src) : strings.t("toast.focusPausedGeneric"))
       } else if (act === "resumed") {
         flash(strings.t("toast.focusResumed"))
@@ -497,6 +505,8 @@ Item {
       for (var key in pending) {
         if (pending[key]) pending[key](false, null, strings.t("error.offline"))
       }
+      backendRetry.interval = root._retryDelayMs
+      root._retryDelayMs = Math.min(30000, root._retryDelayMs * 2)
       backendRetry.restart()
     }
   }
@@ -553,7 +563,6 @@ Item {
     if (delta === 0) return
     var target = Math.max(0, exactPosition() + delta)
     if (duration > 0) target = Math.min(duration, target)
-    scrubPreview(target)
     scrubbing = false
     _hasPreScrubPos = false
     syncPosition(target, true)
@@ -677,11 +686,13 @@ Item {
   function loadUrl(url) {
     var value = String(url || "").trim()
     if (!value) return
+    beginTrackSwitch()
     fire("url.load", { path: value, play: true })
     flash(strings.t("toast.loadingUrl"))
   }
 
   function startDaemon() {
+    _retryDelayMs = 2000
     flash(strings.t("toast.starting"))
     ensureConnected()
   }
@@ -898,16 +909,19 @@ Item {
     if (!value) {
       searchResults = []
       searchTotal = 0
+      searchHasMore = false
       return
     }
     if (Model.isUrl(value)) {
       loadUrl(value)
       searchResults = []
       searchTotal = 0
+      searchHasMore = false
       return
     }
     if (!connected) {
       searchError = strings.t("error.offline")
+      searchHasMore = false
       return
     }
     _searchToken += 1
@@ -916,6 +930,7 @@ Item {
     searching = true
     searchResults = []
     searchTotal = 0
+    searchHasMore = false
     sendRpc("provider.search", { provider: searchProvider, query: value, limit: 30 }, function(ok, result, err) {
       if (token !== root._searchToken) return
       root.searching = false
@@ -923,8 +938,12 @@ Item {
         root.lastSearchAppended = false
         root.searchResults = result.tracks
         root.searchTotal = Number(result.total || result.tracks.length)
+        root.searchHasMore = result.has_more !== undefined
+          ? !!result.has_more
+          : (root.searchResults.length < root.searchTotal)
         root.searchError = ""
       } else {
+        root.searchHasMore = false
         root.searchError = err || strings.t("error.generic")
       }
     })
@@ -947,6 +966,9 @@ Item {
         root.lastSearchAppended = true
         root.searchResults = root.searchResults.concat(result.tracks)
         root.searchTotal = Number(result.total || root.searchResults.length)
+        root.searchHasMore = result.has_more !== undefined
+          ? !!result.has_more
+          : (root.searchResults.length < root.searchTotal)
       } else if (err) {
         root.searchError = err
       }
@@ -1039,6 +1061,7 @@ Item {
       })
     } else if (item.kind === "track") {
       if (browseContext && browseContext.kind === "playlist" && browseContext.id !== undefined) {
+        beginTrackSwitch()
         fire("provider.load", {
           provider: browseContext.provider,
           playlist: browseContext.id,
@@ -1060,6 +1083,7 @@ Item {
   function playBrowseAll() {
     if (!browseContext) return
     if (browseContext.kind === "playlist") {
+      beginTrackSwitch()
       fire("provider.load", {
         provider: browseContext.provider,
         playlist: browseContext.id,
@@ -1106,7 +1130,7 @@ Item {
       }
     }
     browseItems = items
-    if (items.length === 0) browseError = strings.t("browse.empty")
+    browseError = ""
   }
 
   // ------------------------------------------------------------------ lyrics
@@ -1409,9 +1433,11 @@ Item {
 
   Timer {
     id: positionClock
-    interval: (root.lyricsVisible || (root.barLyricsEnabled && root.lyricsSynced)) ? 33 : 500
+    interval: (root.panelVisible && root.lyricsVisible && root.lyricsSynced && !Commons.Style.reduceMotion)
+      ? 33
+      : ((root.barLyricsEnabled && root.lyricsSynced) ? 200 : 500)
     repeat: true
-    running: root.playing && !root.scrubbing && !root.audioBuffering
+    running: root.playing && !root.scrubbing && !root.audioBuffering && !root.barFrameClockActive
     onTriggered: {
       root.position = root.exactPosition()
     }

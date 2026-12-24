@@ -980,9 +980,10 @@ class MusicDaemon:
             prov = str(p.get("provider") or "ytmusic")
             limit = max(1, min(50, int(p.get("limit") or 20)))
             offset = max(0, int(p.get("offset") or 0))
-            tracks = self._ytm.search(query, provider=prov, limit=offset + limit)
+            tracks = self._ytm.search(query, provider=prov, limit=offset + limit + 1)
+            has_more = len(tracks) > offset + limit
             page = [self._annotate_track(t) for t in tracks[offset : offset + limit]]
-            return {"tracks": page, "total": len(tracks)}
+            return {"tracks": page, "total": len(tracks), "has_more": has_more}
 
         if op == "provider.playlists":
             pls = list(self._ytm.playlists())

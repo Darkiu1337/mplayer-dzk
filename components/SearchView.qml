@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -12,6 +13,13 @@ Item {
   property color foreground: Commons.Color.foreground
   property color accent: Commons.Color.accent
   property bool textEditing: searchField.activeFocus
+
+  readonly property string uiFont: "Adwaita Sans"
+  readonly property int controlRadius: Math.max(Style.cornerRadius, 6)
+  readonly property color secondaryForeground: Util.alpha(root.foreground, 0.72)
+  readonly property color mutedForeground: Util.alpha(root.foreground, 0.48)
+  readonly property color surfaceColor: Util.alpha(root.foreground, 0.045)
+  readonly property color surfaceElevated: Util.alpha(root.foreground, 0.085)
 
   readonly property var providerList: service ? service.searchableProviders() : []
   readonly property var results: service ? service.searchResults : []
@@ -100,6 +108,8 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         width: parent.width - searchButton.width - Style.space(6)
         placeholderText: root.strings.t("search.placeholder").arg(Model.providerLabel(root.service ? root.service.searchProvider : "ytmusic"))
+        placeholderTextColor: root.mutedForeground
+        font.family: root.uiFont
         foreground: root.foreground
         accent: root.accent
         onAccepted: if (root.service) root.service.search(text)
@@ -140,6 +150,10 @@ Item {
         iconText: "󰍉"
         bordered: true
         focusable: false
+        radius: root.controlRadius
+        foreground: root.foreground
+        accent: root.accent
+        background: root.surfaceColor
         onClicked: if (root.service) root.service.search(searchField.text)
       }
     }
@@ -163,12 +177,18 @@ Item {
           model: root.providerList
           Button {
             required property var modelData
+            readonly property bool isSelected: !!(root.service && root.service.searchProvider === modelData.key)
             text: Model.providerLabel(modelData.key)
-            selected: root.service && root.service.searchProvider === modelData.key
+            active: isSelected
             bordered: false
             focusable: false
+            radius: root.controlRadius
+            foreground: isSelected ? root.foreground : root.secondaryForeground
+            accent: root.accent
+            background: isSelected ? root.surfaceElevated : Util.alpha(root.foreground, 0)
+            fontFamily: root.uiFont
             fontSize: Style.font.caption
-            horizontalPadding: Style.space(6)
+            horizontalPadding: Style.space(8)
             verticalPadding: Style.space(3)
             onClicked: {
               if (!root.service) return
@@ -181,13 +201,21 @@ Item {
       }
     }
 
-    Text {
-      id: status
+    PanelSeparator {
+      id: searchSep
       anchors.top: providers.bottom
-      anchors.topMargin: Style.space(2)
+      anchors.topMargin: Style.space(4)
       width: parent.width
-      height: visible ? Style.space(20) : 0
-      textFormat: Text.PlainText
+      foreground: root.foreground
+      strength: 0.11
+    }
+
+    PanelSectionHeader {
+      id: status
+      anchors.top: searchSep.bottom
+      anchors.topMargin: Style.space(6)
+      width: parent.width
+      height: visible ? Math.max(Style.space(18), implicitHeight) : 0
       text: {
         if (root.searching) return root.strings.t("search.searching")
         if (root.errorText !== "") return root.errorText
@@ -195,46 +223,75 @@ Item {
         if (root.service && root.service.searchQuery !== "") return root.strings.t("search.empty")
         return root.strings.t("search.hint")
       }
-      color: root.errorText !== "" ? Commons.Color.urgent : Qt.darker(root.foreground, 1.5)
-      font.family: Style.font.family
-      font.pixelSize: Style.font.caption
+      foreground: root.foreground
+      color: root.errorText !== "" ? Commons.Color.urgent : root.mutedForeground
+      fontFamily: root.uiFont
+      fontSize: Style.font.caption
+      font.weight: (root.results.length > 0 && root.errorText === "") ? Font.Medium : Font.Normal
       elide: Text.ElideRight
     }
 
-    ListView {
-      id: resultList
+    Item {
+      id: resultContainer
       anchors.top: status.bottom
+      anchors.topMargin: Style.space(4)
       anchors.bottom: moreRow.visible ? moreRow.top : parent.bottom
       anchors.left: parent.left
       anchors.right: parent.right
-      clip: true
-      spacing: Style.space(1)
-      model: root.results
-      currentIndex: 0
-      boundsBehavior: Flickable.StopAtBounds
 
-      delegate: TrackRow {
-        required property var modelData
-        required property int index
-        readonly property bool isPlaylist: Model.isPlaylistItem(modelData)
-        width: resultList.width
-        track: modelData
-        indexText: ""
-        subtitle: modelData ? (modelData.artist || modelData.genre || "") : ""
-        detail: isPlaylist ? root.strings.t("search.playlist")
-          : (Model.isLive(modelData) ? root.strings.t("now.live") : "")
-        active: !!(root.service && root.service.track && modelData && root.service.track.path === modelData.path)
-        selected: index === resultList.currentIndex
-        showQueue: !isPlaylist
-        showRemove: false
+      ListView {
+        id: resultList
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.rightMargin: resultScrollBar.visible ? Style.space(10) : 0
+        clip: true
+        pixelAligned: true
+        spacing: Style.space(2)
+        model: root.results
+        currentIndex: 0
+        boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: resultScrollBar
+
+        WheelScroll {
+          flickable: resultList
+          stepHeight: Style.space(48)
+        }
+
+        delegate: TrackRow {
+          required property var modelData
+          required property int index
+          readonly property bool isPlaylist: Model.isPlaylistItem(modelData)
+          width: resultList.width
+          track: modelData
+          indexText: ""
+          subtitle: modelData ? (modelData.artist || modelData.genre || "") : ""
+          detail: isPlaylist ? root.strings.t("search.playlist")
+            : (Model.isLive(modelData) ? root.strings.t("now.live") : "")
+          active: !!(root.service && root.service.track && modelData && root.service.track.path === modelData.path)
+          selected: index === resultList.currentIndex
+          showQueue: !isPlaylist
+          showRemove: false
+          foreground: root.foreground
+          accent: root.accent
+          queueTooltip: root.strings.t("search.queue")
+          onActivated: {
+            resultList.currentIndex = index
+            if (root.service) root.service.playTrack(modelData)
+          }
+          onQueueRequested: if (root.service) root.service.queueTrack(modelData)
+        }
+      }
+
+      RuneScrollBar {
+        id: resultScrollBar
+        anchors.top: resultList.top
+        anchors.bottom: resultList.bottom
+        anchors.right: parent.right
+        target: resultList
         foreground: root.foreground
         accent: root.accent
-        queueTooltip: root.strings.t("search.queue")
-        onActivated: {
-          resultList.currentIndex = index
-          if (root.service) root.service.playTrack(modelData)
-        }
-        onQueueRequested: if (root.service) root.service.queueTrack(modelData)
       }
     }
 
@@ -242,17 +299,31 @@ Item {
       id: moreRow
       anchors.bottom: parent.bottom
       width: parent.width
-      height: Style.space(28)
-      visible: !!(root.service && root.results.length > 0 && root.results.length < root.service.searchTotal)
+      height: Style.space(32)
+      visible: !!(root.service && root.results.length > 0 && (root.service.searchHasMore || root.results.length < root.service.searchTotal))
+
+      PanelSeparator {
+        anchors.top: parent.top
+        width: parent.width
+        foreground: root.foreground
+        strength: 0.11
+      }
 
       Button {
         id: moreButton
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
+        anchors.verticalCenterOffset: Style.space(2)
         text: root.strings.t("search.more")
         bordered: false
         focusable: false
+        radius: root.controlRadius
+        foreground: root.accent
+        accent: root.accent
+        fontFamily: root.uiFont
         fontSize: Style.font.caption
+        horizontalPadding: Style.space(8)
+        verticalPadding: Style.space(4)
         onClicked: if (root.service) root.service.searchMore()
       }
     }

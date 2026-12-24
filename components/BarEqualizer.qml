@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // A calm four-bar equalizer for the bar. Kept lightweight and procedural so
 // it stays zero-cost while music plays.
@@ -7,7 +8,7 @@ Item {
   id: root
 
   property bool active: false
-  property color color: Qt.rgba(1, 1, 1, 0.6)
+  property color color: Util.alpha(Commons.Color.accent, 0.85)
   property int barCount: 4
   property real phase: 0
 
@@ -18,7 +19,7 @@ Item {
     interval: 70
     repeat: true
     running: root.active && !Style.reduceMotion
-    onTriggered: root.phase += 0.24
+    onTriggered: root.phase = (root.phase + 0.24) % (Math.PI * 2)
   }
 
   Row {
@@ -37,6 +38,11 @@ Item {
         radius: width / 2
         color: root.color
         anchors.verticalCenter: parent.verticalCenter
+
+        Behavior on height {
+          enabled: !Style.reduceMotion
+          NumberAnimation { duration: Style.duration(70); easing.type: Easing.OutCubic }
+        }
       }
     }
   }

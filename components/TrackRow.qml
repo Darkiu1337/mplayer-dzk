@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "../Model.js" as Model
 
@@ -20,8 +21,18 @@ Item {
   property string queueTooltip: ""
   property string removeTooltip: ""
   property string trailing: ""
-  property color foreground: "#ffffff"
-  property color accent: "#88aaff"
+  property color foreground: Commons.Color.foreground
+  property color accent: Commons.Color.accent
+
+  readonly property string uiFont: "Adwaita Sans"
+  readonly property string monoFont: Style.font.family
+  readonly property int controlRadius: Math.max(Style.cornerRadius, 6)
+  readonly property color secondaryForeground: Util.alpha(root.foreground, 0.72)
+  readonly property color mutedForeground: Util.alpha(root.foreground, 0.48)
+  readonly property color restFill: Util.alpha(root.foreground, 0)
+  readonly property color restBorder: Util.alpha(root.foreground, 0)
+  readonly property bool rowHovered: mouseArea.containsMouse || queueBtn.hot || removeBtn.hot
+  readonly property bool revealActions: rowHovered || root.selected
 
   signal activated()
   signal removeRequested()
@@ -29,145 +40,207 @@ Item {
 
   implicitHeight: Style.space(46)
 
-  Rectangle {
-    anchors.fill: parent
-    radius: Style.cornerRadius
-    color: root.active
-      ? Style.selectedFillFor(root.foreground, root.accent)
-      : ((mouseArea.containsMouse || root.selected) ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
-  }
-
-  MouseArea {
-    id: mouseArea
-    anchors.fill: parent
-    hoverEnabled: true
-    cursorShape: Qt.PointingHandCursor
-    onClicked: root.activated()
-  }
-
   Item {
-    id: row
+    id: visualRow
     anchors.fill: parent
-    anchors.leftMargin: Style.space(8)
-    anchors.rightMargin: Style.space(6)
+    scale: mouseArea.pressed ? 0.99 : 1.0
 
-    readonly property real trackDuration: root.track ? Number(root.track.duration_secs || root.track.duration || 0) : 0
+    Behavior on scale {
+      enabled: !Style.reduceMotion
+      NumberAnimation { duration: Style.duration(90); easing.type: Easing.OutCubic }
+    }
 
-    Row {
-      id: leftGroup
-      anchors.left: parent.left
-      anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(6)
+    Rectangle {
+      id: bg
+      anchors.fill: parent
+      radius: root.controlRadius
+      color: mouseArea.pressed
+        ? Util.alpha(root.foreground, 0.12)
+        : (root.active
+          ? Util.alpha(root.accent, 0.13)
+          : ((root.rowHovered || root.selected) ? Util.alpha(root.foreground, 0.075) : root.restFill))
+      border.width: 1
+      border.color: root.active
+        ? Util.alpha(root.accent, 0.24)
+        : ((root.rowHovered || root.selected) ? Util.alpha(root.foreground, 0.12) : root.restBorder)
 
-      Text {
-        visible: root.indexText !== ""
-        width: visible ? Style.space(22) : 0
-        anchors.verticalCenter: parent.verticalCenter
-        textFormat: Text.PlainText
-        text: root.indexText
-        color: root.active ? root.accent : Qt.darker(root.foreground, 1.5)
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
-        horizontalAlignment: Text.AlignRight
+      Behavior on color {
+        enabled: !Style.reduceMotion
+        ColorAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic }
       }
-
-      Text {
-        visible: root.active
-        width: visible ? Style.space(12) : 0
-        anchors.verticalCenter: parent.verticalCenter
-        textFormat: Text.PlainText
-        text: "󰐊"
-        color: root.accent
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
+      Behavior on border.color {
+        enabled: !Style.reduceMotion
+        ColorAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic }
       }
     }
 
-    Row {
-      id: rightGroup
-      anchors.right: parent.right
+    // Thin left accent indicator bar on the currently playing track.
+    Rectangle {
+      id: activeBar
+      visible: root.active
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(2)
       anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(6)
+      width: Math.max(2, Style.space(3))
+      height: Math.max(Style.space(16), parent.height - Style.space(16))
+      radius: width / 2
+      color: root.accent
+    }
 
-      Text {
-        id: durationText
-        anchors.verticalCenter: parent.verticalCenter
-        visible: text !== ""
-        textFormat: Text.PlainText
-        text: root.detail !== "" ? root.detail
-          : (row.trackDuration > 0 ? Model.formatTime(row.trackDuration) : "")
-        color: Qt.darker(root.foreground, 1.6)
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
-      }
+    MouseArea {
+      id: mouseArea
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: root.activated()
+    }
+
+    Item {
+      id: row
+      anchors.fill: parent
+      anchors.leftMargin: root.active ? Style.space(10) : Style.space(8)
+      anchors.rightMargin: Style.space(6)
+
+      readonly property real trackDuration: root.track ? Number(root.track.duration_secs || root.track.duration || 0) : 0
 
       Row {
-        id: actions
+        id: leftGroup
+        anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
-        spacing: Style.space(1)
+        spacing: Style.space(6)
 
-        Button {
-          visible: root.showQueue
-          iconText: "󰐑"
-          bordered: false
-          focusable: false
-          horizontalPadding: Style.space(4)
-          verticalPadding: Style.space(4)
-          tooltipText: root.queueTooltip
-          onClicked: root.queueRequested()
-        }
-
-        Button {
-          visible: root.showRemove
-          iconText: "󰅖"
-          bordered: false
-          focusable: false
-          horizontalPadding: Style.space(4)
-          verticalPadding: Style.space(4)
-          tooltipText: root.removeTooltip
-          onClicked: root.removeRequested()
+        Text {
+          visible: root.indexText !== ""
+          width: visible ? Style.space(22) : 0
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          text: root.indexText
+          color: root.active ? root.accent : root.mutedForeground
+          font.family: root.monoFont
+          font.pixelSize: Style.font.caption
+          horizontalAlignment: Text.AlignRight
         }
 
         Text {
+          visible: root.active
+          width: visible ? Style.space(12) : 0
           anchors.verticalCenter: parent.verticalCenter
-          visible: root.trailing !== ""
           textFormat: Text.PlainText
-          text: root.trailing
-          color: Qt.darker(root.foreground, 1.55)
-          font.family: Style.font.family
+          text: "󰐊"
+          color: root.accent
+          font.family: root.monoFont
           font.pixelSize: Style.font.caption
         }
       }
-    }
 
-    Column {
-      anchors.left: leftGroup.right
-      anchors.leftMargin: leftGroup.width > 0 ? Style.space(8) : 0
-      anchors.right: rightGroup.left
-      anchors.rightMargin: rightGroup.width > 0 ? Style.space(8) : 0
-      anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(1)
+      Row {
+        id: rightGroup
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: Style.space(6)
 
-      Text {
-        width: parent.width
-        textFormat: Text.PlainText
-        text: root.title || Model.basename(root.track ? root.track.path : "")
-        color: root.foreground
-        font.family: Style.font.family
-        font.pixelSize: Style.font.body
-        font.bold: root.active
-        elide: Text.ElideRight
+        Text {
+          id: durationText
+          anchors.verticalCenter: parent.verticalCenter
+          visible: text !== ""
+          textFormat: Text.PlainText
+          text: root.detail !== "" ? root.detail
+            : (row.trackDuration > 0 ? Model.formatTime(row.trackDuration) : "")
+          color: root.mutedForeground
+          font.family: root.detail !== "" ? root.uiFont : root.monoFont
+          font.pixelSize: Style.font.caption
+        }
+
+        Row {
+          id: actions
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(2)
+
+          Button {
+            id: queueBtn
+            visible: root.showQueue
+            enabled: root.showQueue && root.revealActions
+            opacity: root.revealActions ? 1.0 : 0.0
+            iconText: "󰐑"
+            bordered: false
+            focusable: false
+            radius: root.controlRadius
+            foreground: root.secondaryForeground
+            accent: root.accent
+            horizontalPadding: Style.space(5)
+            verticalPadding: Style.space(4)
+            tooltipText: root.queueTooltip
+            onClicked: root.queueRequested()
+
+            Behavior on opacity {
+              enabled: !Style.reduceMotion
+              NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
+            }
+          }
+
+          Button {
+            id: removeBtn
+            visible: root.showRemove
+            enabled: root.showRemove && root.revealActions
+            opacity: root.revealActions ? 1.0 : 0.0
+            iconText: "󰅖"
+            bordered: false
+            focusable: false
+            radius: root.controlRadius
+            foreground: root.secondaryForeground
+            accent: root.accent
+            horizontalPadding: Style.space(5)
+            verticalPadding: Style.space(4)
+            tooltipText: root.removeTooltip
+            onClicked: root.removeRequested()
+
+            Behavior on opacity {
+              enabled: !Style.reduceMotion
+              NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
+            }
+          }
+
+          Text {
+            anchors.verticalCenter: parent.verticalCenter
+            visible: root.trailing !== ""
+            textFormat: Text.PlainText
+            text: root.trailing
+            color: root.mutedForeground
+            font.family: root.monoFont
+            font.pixelSize: Style.font.caption
+          }
+        }
       }
 
-      Text {
-        width: parent.width
-        visible: text !== ""
-        textFormat: Text.PlainText
-        text: root.subtitle
-        color: Qt.darker(root.foreground, 1.5)
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
-        elide: Text.ElideRight
+      Column {
+        anchors.left: leftGroup.right
+        anchors.leftMargin: leftGroup.width > 0 ? Style.space(8) : 0
+        anchors.right: rightGroup.left
+        anchors.rightMargin: rightGroup.width > 0 ? Style.space(8) : 0
+        anchors.verticalCenter: parent.verticalCenter
+        spacing: Style.space(2)
+
+        Text {
+          width: parent.width
+          textFormat: Text.PlainText
+          text: root.title || Model.basename(root.track ? root.track.path : "")
+          color: root.active ? root.accent : root.foreground
+          font.family: root.uiFont
+          font.pixelSize: Style.font.body
+          font.weight: root.active ? Font.Medium : Font.Normal
+          elide: Text.ElideRight
+        }
+
+        Text {
+          width: parent.width
+          visible: text !== ""
+          textFormat: Text.PlainText
+          text: root.subtitle
+          color: root.secondaryForeground
+          font.family: root.uiFont
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+        }
       }
     }
   }

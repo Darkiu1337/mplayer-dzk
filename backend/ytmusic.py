@@ -236,7 +236,7 @@ class YTMusicClient:
         if provider == "youtube":
             return self._innertube_search(query, params=YTM_PARAMS_VIDEOS, limit=limit, provider="youtube")
         if provider == "yt":
-            half = max(8, limit // 2)
+            half = max(8, (limit + 1) // 2)
             f_songs = self._search_pool.submit(
                 self._innertube_search, query, YTM_PARAMS_SONGS, half, "ytmusic"
             )
@@ -586,7 +586,7 @@ class YTMusicClient:
         )
         try:
             out = subprocess.check_output(
-                ["yt-dlp", "--force-ipv4", "--flat-playlist", "-J", url],
+                ["yt-dlp", "--force-ipv4", "--flat-playlist", "-J", "--", url],
                 stderr=subprocess.DEVNULL,
                 timeout=20,
                 text=True,
@@ -920,7 +920,7 @@ class YTMusicClient:
         if info is None and shutil.which("yt-dlp"):
             try:
                 out = subprocess.check_output(
-                    ["yt-dlp", "--force-ipv4", "--no-playlist", "-j", "-f", "bestaudio/best", url],
+                    ["yt-dlp", "--force-ipv4", "--no-playlist", "-j", "-f", "bestaudio/best", "--", url],
                     stderr=subprocess.DEVNULL,
                     timeout=15,
                     text=True,
@@ -1072,6 +1072,7 @@ class YTMusicClient:
                 "--embed-thumbnail",
                 "-o",
                 str(music_dir / "%(artist,uploader)s - %(title)s.%(ext)s"),
+                "--",
                 path,
             ],
             stdout=subprocess.DEVNULL,

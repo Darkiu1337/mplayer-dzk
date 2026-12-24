@@ -255,9 +255,35 @@ function normalizeLyrics(rawLines) {
       }
     }
 
-    out.push({ start: start, end: end, text: text, words: words })
+    var groupedWords = words.length > 0 ? groupSyllables(words) : []
+    var fallback = groupedWords.length === 0 ? splitFallbackWords(text) : { words: [], totalChars: 1 }
+
+    out.push({
+      start: start,
+      end: end,
+      text: text,
+      words: words,
+      groupedWords: groupedWords,
+      fallbackWords: fallback.words,
+      totalChars: fallback.totalChars
+    })
   }
   return out
+}
+
+// Precompute fallback word tokens and cumulative character offsets once per
+// lyric line so QML lyric delegates never run O(N^2) loops at 60-144Hz.
+function splitFallbackWords(text) {
+  var raw = String(text || "").split(/\s+/)
+  var words = []
+  var offset = 0
+  for (var i = 0; i < raw.length; i++) {
+    var token = raw[i]
+    if (!token) continue
+    words.push({ text: token, charOffset: offset })
+    offset += token.length + 1
+  }
+  return { words: words, totalChars: Math.max(1, offset) }
 }
 
 function hasTimedLyrics(lines) {

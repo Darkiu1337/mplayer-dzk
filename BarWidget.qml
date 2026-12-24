@@ -65,6 +65,11 @@ BarWidget {
   readonly property color foreground: bar ? bar.barForeground : Commons.Color.foreground
   readonly property color accent: Commons.Color.accent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
+  readonly property string uiFont: "Adwaita Sans"
+  readonly property int controlRadius: Math.max(Style.cornerRadius, 6)
+  readonly property color hoverFillColor: Style.hoverFillFor(root.foreground, root.accent)
+  readonly property color pressedFillColor: Style.selectedFillFor(root.foreground, root.accent)
+  readonly property color restFillColor: Util.alpha(hoverFillColor, 0)
 
   readonly property bool showTransport: showBarControls && !verticalBar && (online || demo)
   readonly property bool canAutoHideTransport: autoHideControls && showTransport && hasLabel && !verticalBar
@@ -106,7 +111,7 @@ BarWidget {
   }
   function open() {
     if (panelLoader.item) panelLoader.item.open()
-    if (player) player.requestPanelData()
+    else if (player) player.requestPanelData()
   }
   function openLyrics() {
     if (panelLoader.item && panelLoader.item.openLyrics) panelLoader.item.openLyrics()
@@ -146,6 +151,7 @@ BarWidget {
     player.defaultProvider = String(setting("defaultProvider", "ytmusic"))
     player.setBarLyricsEnabled(root.showBarLyrics)
     player.baseLyricsOffsetMs = root.lyricsOffsetMs
+    player.barFrameClockActive = lyricFrameAnim.running
     if (player.setFocusConfig) {
       player.setFocusConfig(
         root.autoPauseOnOtherMedia,
@@ -177,24 +183,27 @@ BarWidget {
   onFocusModeChanged: if (player && player.setFocusConfig) player.setFocusConfig(autoPauseOnOtherMedia, autoResumeAfterMedia, focusMode, focusIgnoreApps)
   onFocusIgnoreAppsChanged: if (player && player.setFocusConfig) player.setFocusConfig(autoPauseOnOtherMedia, autoResumeAfterMedia, focusMode, focusIgnoreApps)
   Component.onCompleted: applySettings()
+  Component.onDestruction: {
+    if (player) player.barFrameClockActive = false
+  }
 
   TextMetrics {
     id: labelMetrics
-    font.family: root.fontFamily
+    font.family: root.uiFont
     font.pixelSize: Style.font.baseSize
     text: root.displayText
   }
 
   TextMetrics {
     id: lyricMetrics
-    font.family: root.fontFamily
+    font.family: root.uiFont
     font.pixelSize: Style.font.caption
     text: root.liveLyric
   }
 
   FontMetrics {
     id: lyricFontMetrics
-    font.family: root.fontFamily
+    font.family: root.uiFont
     font.pixelSize: Style.font.caption
   }
 
@@ -211,28 +220,41 @@ BarWidget {
 
     Rectangle {
       anchors.fill: parent
-      radius: Style.cornerRadius
+      radius: Math.min(root.controlRadius, Math.floor(height / 2))
       color: btnArea.pressed
-        ? Style.selectedFillFor(root.foreground, root.accent)
-        : (btnArea.containsMouse ? Style.hoverFillFor(root.foreground, root.accent) : "transparent")
+        ? root.pressedFillColor
+        : (btnArea.containsMouse ? root.hoverFillColor : root.restFillColor)
+
+      Behavior on color {
+        enabled: !Style.reduceMotion
+        ColorAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
+      }
     }
 
-    Text {
+    OpticalGlyph {
       anchors.centerIn: parent
-      textFormat: Text.PlainText
+      width: Style.bar.iconCanvas
+      height: Style.bar.iconCanvas
       text: btn.iconGlyph
+      fontFamily: root.fontFamily
+      fontSize: Style.bar.iconFont
+      paintedSize: btn.primary ? Style.bar.iconSize : Math.max(10, Style.bar.iconSize - 1)
+      scale: btnArea.pressed ? 0.97 : 1.0
       color: btnArea.pressed
         ? root.accent
         : (btnArea.containsMouse
           ? root.foreground
           : (btn.primary
-            ? ((root.online || root.demo) ? root.foreground : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.65))
-            : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.88)))
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.body
+            ? ((root.online || root.demo) ? root.foreground : Util.alpha(root.foreground, 0.56))
+            : Util.alpha(root.foreground, 0.84)))
+
+      Behavior on scale {
+        enabled: !Style.reduceMotion
+        NumberAnimation { duration: Style.duration(70); easing.type: Easing.OutCubic }
+      }
       Behavior on color {
-        enabled: !root.bar || root.bar.foregroundAnimationEnabled
-        ColorAnimation { duration: Style.duration(140) }
+        enabled: (!root.bar || root.bar.foregroundAnimationEnabled) && !Style.reduceMotion
+        ColorAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
       }
     }
 
@@ -318,7 +340,7 @@ BarWidget {
     spacing: Style.space(2)
 
     // Leading separator + collapsible transport drawer. Hovering the left edge
-    // (just after workspaces) reveals Prev / Play-Pause / Next + bright dot;
+    // (just after workspaces) reveals Prev / Play-Pause / Next + separator dot;
     // hovering only the song title or lyrics leaves them hidden.
     Item {
       id: transportRevealZone
@@ -350,7 +372,7 @@ BarWidget {
             opacity: root.transportHovered ? 0.72 : 0.24
             Behavior on opacity {
               enabled: !Style.reduceMotion
-              NumberAnimation { duration: Style.duration(140) }
+              NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
             }
           }
 
@@ -367,7 +389,7 @@ BarWidget {
           }
         }
 
-        // Collapsible drawer holding transport buttons + bright separator dot.
+        // Collapsible drawer holding transport buttons + separator dot.
         // Keep visible: true so QML Row always measures transportInner.implicitWidth;
         // clip + width: 0 + opacity: 0 + enabled handle the collapsed state cleanly.
         Item {
@@ -443,7 +465,7 @@ BarWidget {
               }
             }
 
-            // Bright dot separating the transport buttons from the song name.
+            // Quiet separator dot between transport buttons and the song name.
             Rectangle {
               anchors.verticalCenter: parent.verticalCenter
               visible: root.showTransport && root.hasLabel
@@ -451,7 +473,7 @@ BarWidget {
               height: Style.space(4)
               radius: width / 2
               color: root.foreground
-              opacity: 1.0
+              opacity: 0.45
             }
 
             Item {
@@ -469,15 +491,22 @@ BarWidget {
       anchors.verticalCenter: parent.verticalCenter
       visible: root.hasLabel || barEq.visible
       onVisibleChanged: root.injectPanel()
-      implicitWidth: infoRow.implicitWidth + (visible ? Style.space(6) : 0)
+      implicitWidth: infoRow.implicitWidth + (visible ? Style.space(8) : 0)
       implicitHeight: Math.max(Style.space(18), root.barSize - Style.space(6))
       width: implicitWidth
       height: implicitHeight
 
       Rectangle {
         anchors.fill: parent
-        radius: Style.cornerRadius
-        color: infoArea.containsMouse ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+        radius: Math.min(root.controlRadius, Math.floor(height / 2))
+        color: infoArea.pressed
+          ? root.pressedFillColor
+          : (infoArea.containsMouse ? root.hoverFillColor : root.restFillColor)
+
+        Behavior on color {
+          enabled: !Style.reduceMotion
+          ColorAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
+        }
       }
 
       Row {
@@ -497,8 +526,8 @@ BarWidget {
             id: labelText
             textFormat: Text.PlainText
             text: root.displayText
-            color: (root.online || root.demo) ? root.foreground : Qt.darker(root.foreground, 1.35)
-            font.family: root.fontFamily
+            color: (root.online || root.demo) ? root.foreground : Util.alpha(root.foreground, 0.56)
+            font.family: root.uiFont
             font.pixelSize: Style.font.baseSize
             y: Math.round((parent.height - height) / 2)
             x: 0
@@ -525,23 +554,23 @@ BarWidget {
             SequentialAnimation {
               id: marquee
               loops: Animation.Infinite
-              PauseAnimation { duration: 2400 }
+              PauseAnimation { duration: Style.duration(2400) }
               NumberAnimation {
                 target: labelText
                 property: "x"
                 from: 0
                 to: Math.min(0, labelClip.width - labelText.measuredWidth)
-                duration: Math.max(2200, Math.abs(labelText.measuredWidth - labelClip.width) * 28)
-                easing.type: Easing.InOutSine
+                duration: Style.duration(Math.max(2200, Math.abs(labelText.measuredWidth - labelClip.width) * 28))
+                easing.type: Easing.OutCubic
               }
-              PauseAnimation { duration: 1800 }
+              PauseAnimation { duration: Style.duration(1800) }
               NumberAnimation {
                 target: labelText
                 property: "x"
                 from: Math.min(0, labelClip.width - labelText.measuredWidth)
                 to: 0
-                duration: Math.max(1800, Math.abs(labelText.measuredWidth - labelClip.width) * 22)
-                easing.type: Easing.InOutSine
+                duration: Style.duration(Math.max(1800, Math.abs(labelText.measuredWidth - labelClip.width) * 22))
+                easing.type: Easing.OutCubic
               }
             }
           }
@@ -552,7 +581,7 @@ BarWidget {
           anchors.verticalCenter: parent.verticalCenter
           visible: root.showEqualizer && !root.verticalBar && (root.online || root.demo) && root.playing
           active: visible && !root.buffering && (!root.bar || !root.bar.barHidden) && !root.underFullscreen
-          color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.85)
+          color: Util.alpha(root.accent, 0.85)
           width: visible ? barEq.implicitWidth : 0
         }
       }
@@ -598,7 +627,7 @@ BarWidget {
       // Add a small cushion over TextMetrics (width vs advanceWidth/kerning) so
       // fitting lines never get clipped or elided by a few pixels.
       readonly property int measuredLyricWidth: rawTextWidth > 0 ? rawTextWidth + Style.space(6) : 0
-      readonly property int padX: Style.space(3)
+      readonly property int padX: Style.space(4)
       readonly property int maxClipWidth: Math.max(Style.space(60), root.maxBarLyricWidth - padX * 2)
       readonly property int targetWidth: root.hasLiveLyric
         ? Math.min(root.maxBarLyricWidth, measuredLyricWidth + padX * 2)
@@ -616,8 +645,15 @@ BarWidget {
 
       Rectangle {
         anchors.fill: parent
-        radius: Style.cornerRadius
-        color: lyricBoxArea.containsMouse ? Style.hoverFillFor(root.foreground, root.accent) : "transparent"
+        radius: Math.min(root.controlRadius, Math.floor(height / 2))
+        color: lyricBoxArea.pressed
+          ? root.pressedFillColor
+          : (lyricBoxArea.containsMouse ? root.hoverFillColor : root.restFillColor)
+
+        Behavior on color {
+          enabled: !Style.reduceMotion
+          ColorAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
+        }
       }
 
       Item {
@@ -630,15 +666,15 @@ BarWidget {
         height: Math.ceil(lyricMetrics.height)
         clip: true
 
-        // Base layer: upcoming (unsung) words in dim gray.
+        // Base layer: upcoming (unsung) words in dim muted foreground.
         Text {
           id: barLyricText
           anchors.verticalCenter: parent.verticalCenter
           x: 0
           textFormat: Text.PlainText
           text: root.liveLyric
-          color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.34)
-          font.family: root.fontFamily
+          color: Util.alpha(root.foreground, 0.36)
+          font.family: root.uiFont
           font.pixelSize: Style.font.caption
 
           // Only elide when reduced motion prevents scrolling an overflowing line;
@@ -760,6 +796,9 @@ BarWidget {
               && !Style.reduceMotion && !!root.player && root.player.lyricsSynced
               && !root.player.audioBuffering && !root.player.scrubbing
               && (!root.bar || !root.bar.barHidden) && !root.underFullscreen
+            onRunningChanged: {
+              if (root.player) root.player.barFrameClockActive = running
+            }
             onTriggered: {
               if (root.player && root.player.playing && !root.player.scrubbing && !root.player.audioBuffering) {
                 root.player.position = root.player.exactPosition()
@@ -794,9 +833,9 @@ BarWidget {
           }
         }
 
-        // Sung-words overlay: progressively sweeps left-to-right from dim gray
-        // into crisp bright foreground (accent only on hover so the equalizer
-        // stays the lone accent pop beside it).
+        // Sung-words overlay: progressively sweeps left-to-right from muted
+        // into crisp foreground (accent on hover so the equalizer stays the
+        // lone accent pop beside it).
         Item {
           anchors.top: barLyricText.top
           anchors.bottom: barLyricText.bottom
@@ -867,11 +906,11 @@ BarWidget {
     visible: root.showProgress && root.duration > 0 && !root.verticalBar && !root.opened && (root.online || root.demo)
     x: (infoBox.visible && root.hasLabel)
       ? (contentRow.x + infoBox.x + infoRow.x + labelClip.x)
-      : (infoBox.visible ? (contentRow.x + infoBox.x + Style.space(3)) : contentRow.x)
+      : (infoBox.visible ? (contentRow.x + infoBox.x + Style.space(4)) : contentRow.x)
     y: parent.height - height - Style.space(2)
     width: (infoBox.visible && root.hasLabel)
       ? labelClip.width
-      : (infoBox.visible ? Math.max(0, infoBox.width - Style.space(6)) : contentRow.width)
+      : (infoBox.visible ? Math.max(0, infoBox.width - Style.space(8)) : contentRow.width)
     height: Math.max(1, Style.space(2))
 
     Rectangle {
@@ -896,16 +935,16 @@ BarWidget {
     id: activeUnderline
     visible: root.opened && !root.verticalBar
     readonly property Item targetItem: infoBox.visible ? infoBox : transportRevealZone
-    x: contentRow.x + targetItem.x + Style.space(3)
+    x: contentRow.x + targetItem.x + Style.space(4)
     y: parent.height - height - Style.space(1)
-    width: Math.max(Style.space(16), targetItem.width - Style.space(6))
+    width: Math.max(Style.space(16), targetItem.width - Style.space(8))
     height: Math.max(2, Style.space(2))
     radius: height / 2
     color: root.accent
     opacity: root.opened ? 1.0 : 0.0
     Behavior on opacity {
       enabled: !Style.reduceMotion
-      NumberAnimation { duration: Style.duration(140) }
+      NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic }
     }
   }
 

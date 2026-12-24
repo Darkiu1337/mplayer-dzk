@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
@@ -13,6 +14,11 @@ Item {
   property color accent: Commons.Color.accent
   property bool textEditing: false
 
+  readonly property string uiFont: "Adwaita Sans"
+  readonly property int controlRadius: Math.max(Style.cornerRadius, 6)
+  readonly property color secondaryForeground: Util.alpha(root.foreground, 0.72)
+  readonly property color mutedForeground: Util.alpha(root.foreground, 0.48)
+
   readonly property var items: service ? service.browseItems : []
   readonly property bool loading: service ? service.browseLoading : false
   readonly property string errorText: service ? service.browseError : ""
@@ -20,7 +26,7 @@ Item {
   implicitHeight: content.implicitHeight
 
   function moveCursor(dx, dy) {
-    if (dy === 0) return
+    if (dy === 0 || items.length === 0) return
     var next = Math.max(0, Math.min(items.length - 1, browseList.currentIndex + dy))
     browseList.currentIndex = next
     browseList.positionViewAtIndex(next, ListView.Contain)
@@ -68,6 +74,11 @@ Item {
         iconText: "󰁍"
         bordered: false
         focusable: false
+        radius: root.controlRadius
+        foreground: root.secondaryForeground
+        accent: root.accent
+        horizontalPadding: Style.space(6)
+        verticalPadding: Style.space(4)
         tooltipText: root.strings.t("browse.back")
         onClicked: if (root.service) root.service.browseBack()
       }
@@ -81,7 +92,13 @@ Item {
         text: root.strings.t("browse.playAll")
         bordered: false
         focusable: false
+        radius: root.controlRadius
+        foreground: root.accent
+        accent: root.accent
+        fontFamily: root.uiFont
         fontSize: Style.font.caption
+        horizontalPadding: Style.space(8)
+        verticalPadding: Style.space(4)
         onClicked: if (root.service) root.service.playBrowseAll()
       }
 
@@ -96,74 +113,112 @@ Item {
           ? root.service.browseTitle
           : root.strings.t("browse.title")
         color: root.foreground
-        font.family: Style.font.family
+        font.family: root.uiFont
         font.pixelSize: Style.font.body
-        font.bold: true
+        font.weight: Font.Medium
         elide: Text.ElideRight
       }
     }
 
-    Text {
-      id: status
+    PanelSeparator {
+      id: headerSep
       anchors.top: header.bottom
+      anchors.topMargin: Style.space(4)
       width: parent.width
-      height: visible ? Style.space(20) : 0
-      textFormat: Text.PlainText
+      foreground: root.foreground
+      strength: 0.11
+    }
+
+    PanelSectionHeader {
+      id: status
+      anchors.top: headerSep.bottom
+      anchors.topMargin: visible ? Style.space(6) : 0
+      width: parent.width
+      height: visible ? Math.max(Style.space(18), implicitHeight) : 0
       text: root.loading ? root.strings.t("browse.loading") : root.errorText
       visible: root.loading || root.errorText !== ""
-      color: root.errorText !== "" ? Commons.Color.urgent : Qt.darker(root.foreground, 1.5)
-      font.family: Style.font.family
-      font.pixelSize: Style.font.caption
+      foreground: root.foreground
+      color: root.errorText !== "" ? Commons.Color.urgent : root.mutedForeground
+      fontFamily: root.uiFont
+      fontSize: Style.font.caption
+      font.weight: Font.Normal
       elide: Text.ElideRight
     }
 
     Text {
-      anchors.centerIn: parent
+      anchors.centerIn: browseContainer
       visible: !root.loading && root.items.length === 0 && root.errorText === ""
       width: parent.width - Style.space(24)
       textFormat: Text.PlainText
       text: root.strings.t("browse.empty")
-      color: Qt.darker(root.foreground, 1.4)
-      font.family: Style.font.family
+      color: root.mutedForeground
+      font.family: root.uiFont
       font.pixelSize: Style.font.body
       horizontalAlignment: Text.AlignHCenter
       wrapMode: Text.WordWrap
     }
 
-    ListView {
-      id: browseList
-      anchors.top: status.bottom
+    Item {
+      id: browseContainer
+      anchors.top: status.visible ? status.bottom : headerSep.bottom
+      anchors.topMargin: Style.space(6)
       anchors.bottom: parent.bottom
       anchors.left: parent.left
       anchors.right: parent.right
-      clip: true
-      spacing: Style.space(1)
-      model: root.items
-      currentIndex: 0
-      boundsBehavior: Flickable.StopAtBounds
 
-      delegate: TrackRow {
-        required property var modelData
-        required property int index
-        readonly property bool isTrackRow: modelData.kind === "track" || modelData.kind === "history"
-        width: browseList.width
-        track: modelData.track || null
-        title: modelData.title || (track ? Model.trackTitle(track) : "")
-        subtitle: modelData.subtitle || (track ? Model.trackArtist(track) : "")
-        detail: ""
-        trailing: isTrackRow ? "" : "󰅂"
-        active: !!(track && root.service && root.service.track && track.path === root.service.track.path)
-        selected: index === browseList.currentIndex
-        showQueue: isTrackRow
-        showRemove: false
+      ListView {
+        id: browseList
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.rightMargin: browseScrollBar.visible ? Style.space(10) : 0
+        clip: true
+        pixelAligned: true
+        spacing: Style.space(2)
+        model: root.items
+        currentIndex: 0
+        boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: browseScrollBar
+
+        WheelScroll {
+          flickable: browseList
+          stepHeight: Style.space(48)
+        }
+
+        delegate: TrackRow {
+          required property var modelData
+          required property int index
+          readonly property bool isTrackRow: modelData.kind === "track" || modelData.kind === "history"
+          width: browseList.width
+          track: modelData.track || null
+          title: modelData.title || (track ? Model.trackTitle(track) : "")
+          subtitle: modelData.subtitle || (track ? Model.trackArtist(track) : "")
+          detail: ""
+          trailing: isTrackRow ? "" : "󰅂"
+          active: !!(track && root.service && root.service.track && track.path === root.service.track.path)
+          selected: index === browseList.currentIndex
+          showQueue: isTrackRow
+          showRemove: false
+          foreground: root.foreground
+          accent: root.accent
+          queueTooltip: root.strings.t("search.queue")
+          onActivated: {
+            browseList.currentIndex = index
+            if (root.service) root.service.browseOpen(modelData)
+          }
+          onQueueRequested: if (root.service && track) root.service.queueTrack(track)
+        }
+      }
+
+      RuneScrollBar {
+        id: browseScrollBar
+        anchors.top: browseList.top
+        anchors.bottom: browseList.bottom
+        anchors.right: parent.right
+        target: browseList
         foreground: root.foreground
         accent: root.accent
-        queueTooltip: root.strings.t("search.queue")
-        onActivated: {
-          browseList.currentIndex = index
-          if (root.service) root.service.browseOpen(modelData)
-        }
-        onQueueRequested: if (root.service && track) root.service.queueTrack(track)
       }
     }
   }
