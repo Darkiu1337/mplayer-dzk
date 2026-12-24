@@ -1,68 +1,66 @@
+<div align="center">
+
 # mplayer-dzk
 
-A **self-contained** Omarchy bar & panel music player for YouTube Music — no external music daemon or `systemd` service required.
+**Self-contained Omarchy bar & panel music player for YouTube Music — live word-synced lyrics, `mpv`, and `yt-dlp`.**
 
-![The player panel](panel.png)
+[![License: MIT](https://img.shields.io/badge/license-MIT-6e7681?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/plugin-Omarchy%20Shell-c8323c?style=flat-square)](#install)
+[![Backend](https://img.shields.io/badge/backend-Python%203%20%C2%B7%20mpv%20%C2%B7%20yt--dlp-5eead4?style=flat-square)](#install)
 
-## What it does
+[Features](#features) · [Install](#install) · [Controls](#controls) · [IPC](#ipc)
 
-- **Self-contained backend (`backend/`).** Pure Python 3 stdlib stdio JSON-RPC daemon spawned and managed directly by `omarchy-shell`, paired with lazy-started **`mpv`** (starts only when you play and exits cleanly with the shell).
-- **Bar widget, right after the workspaces.** Dynamic leading/trailing separators, auto-hiding transport buttons (260 ms hover dwell at the left edge), scrolling title and artist, animated equalizer, live word-by-word synced lyrics, and a thin progress line / dynamic active underline.
-- **Fast YouTube Music search & RDAMVM autoplay.** Direct YouTube Music Innertube search (~300 ms, no API key required, returns studio audio tracks) plus automatic similar-song radio queueing.
-- **In-memory stream URL cache & localhost proxy.** Resolves playback URLs with TTL caching through a local `StreamProxy` so seeking and track switching stay responsive with zero orphaned disk cache growth.
-- **Studio-grade synced lyrics.** Fetches word/syllable-level timestamps from LyricsPlus (Apple Music / Musixmatch), aligns Official Music Video intros against LRCLIB, and aligns mid-song video breaks via SponsorBlock `music_offtopic`. Includes click-to-seek and persistent `− / +` sync nudge.
-- **MPRIS2 D-Bus support.** Media keys and lockscreen controls work out of the box (`org.mpris.MediaPlayer2.omarchymusic`).
-- **One-click dependency & OAuth setup.** Missing runtime packages (`mpv`, `yt-dlp`, `ffmpeg`) are detected automatically and can be installed via the in-panel **Setup / Install deps** button (`setup.sh`).
+</div>
 
-## Requirements
+<p align="center">
+  <img src="docs/bar.png" alt="mplayer-dzk bar widget with live synced lyrics" />
+</p>
 
-- `mpv`, `yt-dlp`, `ffmpeg`, `python3`, `pactl` (`libpulse`), `python-dbus`, `python-gobject` (standard Arch repos — checked/installed automatically by `./setup.sh`).
+## Features
+
+| Area | Highlights |
+|---|---|
+| **Zero-daemon Backend** | Lightweight Python 3 JSON-RPC worker managed directly by `omarchy-shell`, paired with lazy-started `mpv` and TTL-cached stream resolution. |
+| **Bar Widget** | Auto-hiding transport controls on left-edge hover, marquee title/artist, animated equalizer, progress underline, and word-by-word synced lyrics. |
+| **Synced Lyrics** | Word/syllable timestamps via LyricsPlus with LRCLIB and SponsorBlock intro/break alignment, click-to-seek, and persistent `− / +` sync offset. |
+| **Panel & Queue** | Cached tabs for **Now Playing**, **Queue** (reorder & up next), **Search** (YouTube Music / YouTube), and **Browse** (optional private playlists via OAuth). |
+| **System Integration** | MPRIS2 media keys & lockscreen controls, audio-focus auto-pause/resume, output device switcher, EQ presets, speed control, and live light/dark theming. |
 
 ## Install
 
-```bash
+```sh
 omarchy plugin add https://github.com/Darkiu1337/mplayer-dzk.git --enable --section left --after omarchy.workspaces
-~/.config/omarchy/plugins/mplayer-dzk/setup.sh --deps-only   # install dependencies only
-~/.config/omarchy/plugins/mplayer-dzk/setup.sh --check       # audit dependencies without changing anything
-~/.config/omarchy/plugins/mplayer-dzk/setup.sh               # full setup including optional YouTube Music OAuth
+~/.config/omarchy/plugins/mplayer-dzk/setup.sh
 ```
+
+Setup flags:
+
+- `./setup.sh --check` — audit runtime packages (`mpv`, `yt-dlp`, `ffmpeg`, `python3`, `pactl`, `python-dbus`, `python-gobject`)
+- `./setup.sh --deps-only` — install missing packages without OAuth or shell reload
 
 ## Controls
 
+<details>
+<summary><b>Bar & panel controls</b></summary>
+
 | Where | Input | Action |
 |---|---|---|
-| Bar (left `│` edge) | Hover (260 ms) | Reveal Previous / Play-Pause / Next |
-| Bar (title) | Left click | Open / close player panel |
-| Bar | Middle click | Next track |
-| Bar | Right click | Open / close player panel |
-| Bar | Wheel | Volume (Shift+wheel: seek ±10 s, Ctrl+wheel: prev/next) |
-| Bar (lyrics) | Left click | Open Lyrics card |
+| Bar (left edge) | Hover | Reveal Previous / Play-Pause / Next |
+| Bar (title / lyrics) | Left click | Open player panel / Lyrics view |
+| Bar | Middle click / Wheel | Next track · Volume (`Shift`: seek ±10s, `Ctrl`: prev/next) |
 | Panel | `Space` / `Enter` | Play / pause |
-| Panel | `←` / `→` | Seek ±10 s (Now Playing) |
-| Panel | `↑` / `↓` | Volume (Now Playing) or list cursor |
-| Panel | `Tab` / `Shift+Tab` | Switch between Now, Queue, Search and Browse |
-| Panel | `Esc` | Close |
-| Search | `↓` | Move from the field to the results |
-| Search | `Enter` | Play selected result (or load pasted URL) |
-| Search | `Shift+Enter` | Send selected result to up next |
-| Queue | `x` / `Delete` | Remove selected track |
-| Queue | `Ctrl+↑` / `Ctrl+↓` | Reorder selected track |
+| Panel | `←` / `→` · `↑` / `↓` | Seek ±10s · Volume / list cursor |
+| Panel | `Tab` / `Shift+Tab` / `Esc` | Switch tabs / close |
+| Queue | `x` / `Delete` · `Ctrl+↑` / `↓` | Remove / reorder track |
 
-## IPC and keybindings
+</details>
 
-```bash
-omarchy-shell mplayer-dzk toggle
-omarchy-shell mplayer-dzk search
-omarchy-shell mplayer-dzk playPause
-omarchy-shell mplayer-dzk next
-omarchy-shell mplayer-dzk previous
-omarchy-shell mplayer-dzk volumeUp
-omarchy-shell mplayer-dzk volumeDown
-omarchy-shell mplayer-dzk status
+## IPC
+
+```sh
+omarchy-shell mplayer-dzk toggle       # playPause | next | previous | search | volumeUp | volumeDown | status
 ```
 
-Example Hyprland binding:
+## License
 
-```ini
-bindd = SUPER SHIFT, M, Open mplayer-dzk, exec, omarchy-shell mplayer-dzk toggle
-```
+MIT — see [LICENSE](LICENSE).
