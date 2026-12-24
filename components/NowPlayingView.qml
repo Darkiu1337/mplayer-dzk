@@ -17,7 +17,7 @@ Item {
   property bool showAlbumArt: true
   property bool textEditing: false
 
-  readonly property string uiFont: "Adwaita Sans"
+  readonly property string uiFont: Style.font.family
   readonly property string monoFont: Style.font.family
   readonly property int controlRadius: Math.max(Style.cornerRadius, 6)
   readonly property int panelRadius: Math.max(Style.cornerRadius, 10)

@@ -29,7 +29,7 @@ Panel {
   readonly property bool viewTextEditing: !!(root.view && root.view.textEditing === true)
   readonly property color contentForeground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color contentAccent: Commons.Color.accent
-  readonly property string uiFont: "Adwaita Sans"
+  readonly property string uiFont: root.contentFont
   readonly property string contentFont: bar ? bar.fontFamily : Style.font.family
   readonly property int controlRadius: Math.max(Style.cornerRadius, 6)
   readonly property int panelRadius: Math.max(Style.cornerRadius, 10)

@@ -65,7 +65,7 @@ BarWidget {
   readonly property color foreground: bar ? bar.barForeground : Commons.Color.foreground
   readonly property color accent: Commons.Color.accent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  readonly property string uiFont: "Adwaita Sans"
+  readonly property string uiFont: root.fontFamily
   readonly property int controlRadius: Math.max(Style.cornerRadius, 6)
   readonly property color hoverFillColor: Style.hoverFillFor(root.foreground, root.accent)
   readonly property color pressedFillColor: Style.selectedFillFor(root.foreground, root.accent)

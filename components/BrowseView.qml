@@ -14,7 +14,7 @@ Item {
   property color accent: Commons.Color.accent
   property bool textEditing: false
 
-  readonly property string uiFont: "Adwaita Sans"
+  readonly property string uiFont: Style.font.family
   readonly property int controlRadius: Math.max(Style.cornerRadius, 6)
   readonly property color secondaryForeground: Util.alpha(root.foreground, 0.72)
   readonly property color mutedForeground: Util.alpha(root.foreground, 0.48)
