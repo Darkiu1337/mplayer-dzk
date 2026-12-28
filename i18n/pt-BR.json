@@ -76,6 +76,7 @@
   "browse.recent": "Recentes",
   "browse.recentHint": "O que você ouviu recentemente",
   "browse.back": "Voltar",
+  "browse.refresh": "Atualizar",
   "browse.loading": "Carregando…",
   "browse.empty": "Nada aqui.",
   "browse.trackCount": {
@@ -85,6 +86,7 @@
   "error.generic": "Não foi possível concluir a operação.",
   "error.offline": "O player está offline.",
   "toast.saving": "Salvando faixa…",
+  "toast.saved": "Salvo em ~/Music",
   "toast.loadingUrl": "Carregando URL…",
   "toast.queued": "Adicionado à fila.",
   "toast.playing": "Tocando agora.",

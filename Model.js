@@ -239,7 +239,7 @@ function normalizeLyrics(rawLines) {
         if (!isFinite(ws) || ws < 0) ws = start
         var we = Number(rw.end || 0)
         if (!isFinite(we) || we < ws) we = ws
-        words.push({ start: ws, end: we, text: wt })
+        words.push({ start: ws, end: we, text: wt, bg: !!rw.bg })
       }
       // Musixmatch word-sync omits trailing spaces between words, whereas
       // Apple Music syllabus embeds them ("Why "). Normalize so concatenating
@@ -310,17 +310,31 @@ function groupSyllables(words) {
   var curText = ""
   var curStart = -1
   var curEnd = 0
+  var curBg = false
   for (var i = 0; i < words.length; i++) {
     var w = words[i]
     if (!w || !w.text) continue
-    if (curStart < 0) curStart = Number(w.start || 0)
+    var wBg = !!w.bg
+    if (curText !== "" && wBg !== curBg) {
+      var prevTrimmed = curText.trim()
+      if (prevTrimmed !== "") {
+        groups.push({ text: prevTrimmed, start: curStart >= 0 ? curStart : 0, end: curEnd, bg: curBg })
+      }
+      curText = ""
+      curStart = -1
+      curEnd = 0
+    }
+    if (curStart < 0) {
+      curStart = Number(w.start || 0)
+      curBg = wBg
+    }
     curText += String(w.text)
     var we = Number(w.end || w.start || 0)
     if (we > curEnd) curEnd = we
     if (/\s$/.test(w.text)) {
       var trimmed = curText.trim()
       if (trimmed !== "") {
-        groups.push({ text: trimmed, start: curStart, end: curEnd })
+        groups.push({ text: trimmed, start: curStart, end: curEnd, bg: curBg })
       }
       curText = ""
       curStart = -1
@@ -329,7 +343,7 @@ function groupSyllables(words) {
   }
   var tail = curText.trim()
   if (tail !== "") {
-    groups.push({ text: tail, start: curStart >= 0 ? curStart : 0, end: curEnd })
+    groups.push({ text: tail, start: curStart >= 0 ? curStart : 0, end: curEnd, bg: curBg })
   }
   return groups
 }
@@ -359,15 +373,28 @@ function linePixelSweep(line, wordPixelSegs, rawTextWidth, posSec, nextStart, tr
   var ns = Number(nextStart || 0)
   if (wordPixelSegs && wordPixelSegs.length > 0) {
     var lastX = 0
+    var prevWs = 0
     for (var i = 0; i < wordPixelSegs.length; i++) {
       var seg = wordPixelSegs[i]
       var ws = Number(seg.start || 0)
       var we = Number(seg.end || ws)
+      if (seg.bg && ws < prevWs) {
+        ws = prevWs
+        we = Math.max(ws, we)
+      }
+      if (ws > prevWs) prevWs = ws
       if (i + 1 < wordPixelSegs.length) {
         var nextWs = Number(wordPixelSegs[i + 1].start || 0)
         if (nextWs > ws && we > nextWs) we = nextWs
+      } else {
+        var segLen = Number(seg.textLen || 0)
+        if (segLen >= 2 && (we - ws) < 0.14) {
+          var smoothSegDur = Math.max(0.35, Math.min(1.4, segLen * 0.095))
+          we = ws + smoothSegDur
+        }
       }
       if (ns > ws && we > ns) we = ns
+      else if (ns <= ws && Number(trackDuration || 0) > ws && we > Number(trackDuration)) we = Number(trackDuration)
       if (posSec <= ws) {
         return clamp(lastX, 0, rawTextWidth)
       }
@@ -406,14 +433,27 @@ function lineWordProgress(line, posSec, nextStart, trackDuration) {
     }
     if (totalLen > 0) {
       var acc = 0
+      var prevWs = 0
       for (var k = 0; k < words.length; k++) {
         var ws = Number(words[k].start || start)
         var we = Number(words[k].end || ws)
+        if (words[k].bg && ws < prevWs) {
+          ws = prevWs
+          we = Math.max(ws, we)
+        }
+        if (ws > prevWs) prevWs = ws
         if (k + 1 < words.length) {
           var nextWs = Number(words[k + 1].start || start)
           if (nextWs > ws && we > nextWs) we = nextWs
+        } else {
+          var lastLen = lens[k]
+          if (lastLen >= 2 && (we - ws) < 0.14) {
+            var smoothWordDur = Math.max(0.35, Math.min(1.4, lastLen * 0.095))
+            we = ws + smoothWordDur
+          }
         }
         if (ns > ws && we > ns) we = ns
+        else if (ns <= ws && Number(trackDuration || 0) > ws && we > Number(trackDuration)) we = Number(trackDuration)
         var wlen = lens[k]
         if (posSec <= ws) {
           return clamp(acc / totalLen, 0, 1)
@@ -431,16 +471,21 @@ function lineWordProgress(line, posSec, nextStart, trackDuration) {
   if (end > start) {
     var effEnd = (ns > start && end > ns) ? ns : end
     var exactDur = Math.max(0.35, effEnd - start)
-    return clamp((posSec - start) / exactDur, 0, 1)
+    var textLen0 = String(line.text).length
+    var syntheticTouch = (ns > start && Math.abs(end - ns) <= 0.08 && exactDur > Math.max(4.5, textLen0 * 0.14))
+    if (!syntheticTouch) {
+      return clamp((posSec - start) / exactDur, 0, 1)
+    }
   }
 
   var textLen = String(line.text).length
-  var estimated = Math.max(1.0, textLen * 0.074)
+  var estimated = Math.max(1.6, textLen * 0.088)
   var singDur = estimated
   if (ns <= start && Number(trackDuration || 0) > start) ns = Number(trackDuration)
   if (ns > start) {
     var gap = ns - start
-    singDur = Math.max(0.45, Math.min(gap * 0.86, estimated * 1.25))
+    var maxDur = gap <= 4.6 ? Math.max(estimated * 1.35, gap * 0.68) : (estimated * 1.35)
+    singDur = Math.max(0.45, Math.min(gap * 0.84, maxDur))
   }
   return clamp((posSec - start) / singDur, 0, 1)
 }

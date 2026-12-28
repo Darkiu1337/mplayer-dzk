@@ -104,6 +104,7 @@ Item {
   }
 
   function scrollLyricsToActive(immediate) {
+    if (!root.service || !root.service.panelVisible) return
     if (!lyricsList || !lyricsSynced || activeLyric < 0) return
     if (userScrolledLyrics && !immediate) return
     if (activeLyric >= lyricsList.count) return
@@ -129,6 +130,18 @@ Item {
     userScrolledLyrics = false
     manualScrollCooldown.stop()
     Qt.callLater(function() { if (root && root.scrollLyricsToActive) root.scrollLyricsToActive(true) })
+  }
+
+  Connections {
+    target: root.service
+    ignoreUnknownSignals: true
+    function onPanelVisibleChanged() {
+      if (root.service && root.service.panelVisible && root.service.lyricsVisible) {
+        root.userScrolledLyrics = false
+        manualScrollCooldown.stop()
+        Qt.callLater(function() { if (root && root.scrollLyricsToActive) root.scrollLyricsToActive(true) })
+      }
+    }
   }
 
   Timer {
@@ -850,12 +863,15 @@ Item {
           }
 
           Rectangle {
+            id: syncBadge
             anchors.verticalCenter: parent.verticalCenter
             visible: root.lyricsSynced && root.lyrics.length > 0 && !(root.service && root.service.lyricsLoading)
             width: syncBadgeText.implicitWidth + Style.space(10)
             height: syncBadgeText.implicitHeight + Style.space(4)
             radius: height / 2
             color: Util.alpha(root.accent, 0.14)
+
+            readonly property string sourceTip: root.service ? String(root.service.lyricsSource || "") : ""
 
             Text {
               id: syncBadgeText
@@ -867,6 +883,36 @@ Item {
               color: root.accent
               font.family: root.uiFont
               font.pixelSize: Style.font.caption
+            }
+
+            MouseArea {
+              id: syncBadgeArea
+              anchors.fill: parent
+              hoverEnabled: true
+              acceptedButtons: Qt.NoButton
+            }
+
+            ToolTip {
+              visible: syncBadge.sourceTip !== "" && syncBadgeArea.containsMouse
+              delay: 350
+              padding: 0
+              background: Rectangle {
+                color: Commons.Color.tooltip.background
+                border.width: 1
+                border.color: Commons.Color.tooltip.border
+                radius: root.controlRadius
+              }
+              contentItem: Text {
+                textFormat: Text.PlainText
+                text: syncBadge.sourceTip
+                color: Commons.Color.tooltip.text
+                font.family: root.uiFont
+                font.pixelSize: Style.font.bodySmall
+                leftPadding: Style.spacing.controlPaddingX
+                rightPadding: Style.spacing.controlPaddingX
+                topPadding: Style.spacing.controlPaddingY
+                bottomPadding: Style.spacing.controlPaddingY
+              }
             }
           }
         }
@@ -1014,7 +1060,7 @@ Item {
           spacing: Style.space(4)
           header: Item { width: 1; height: Style.space(4) }
           footer: Item { width: 1; height: Style.space(12) }
-          model: root.service && root.service.lyricsVisible ? root.lyrics : []
+          model: (root.service && root.service.panelVisible && root.service.lyricsVisible) ? root.lyrics : []
           boundsBehavior: Flickable.StopAtBounds
           interactive: contentHeight > height
           ScrollBar.vertical: lyricsScrollBar
@@ -1114,7 +1160,7 @@ Item {
                   textFormat: Text.PlainText
                   text: String(modelData.text || "")
                   color: sung ? (lyricLine.isCurrent ? root.accent : root.foreground) : root.foreground
-                  opacity: sung ? (lyricLine.isCurrent ? 1.0 : 0.72) : (lyricLine.isCurrent ? 0.45 : 0.36)
+                  opacity: sung ? (lyricLine.isCurrent ? (modelData.bg ? 0.85 : 1.0) : 0.72) : (lyricLine.isCurrent ? (modelData.bg ? 0.36 : 0.45) : 0.36)
                   font.family: root.uiFont
                   font.pixelSize: Style.font.body
                   font.weight: lyricLine.isCurrent ? Font.DemiBold : Font.Normal
@@ -1157,7 +1203,8 @@ Item {
                 if (!lyricLine.canSeek || !root.service) return
                 root.userScrolledLyrics = false
                 manualScrollCooldown.stop()
-                root.service.seekTo(Number(lyricLine.modelData.start || 0))
+                var nudge = root.service ? Number(root.service.trackLyricsNudgeSec || 0) : 0
+                root.service.seekTo(Math.max(0, Number(lyricLine.modelData.start || 0) - nudge))
               }
             }
           }

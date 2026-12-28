@@ -187,12 +187,16 @@ Item {
   property bool browseLoading: false
   property string browseError: ""
   property int _browseToken: 0
+  property string _browseRequest: ""
+  property string _browseOp: ""
+  property var _browseParams: null
 
   // ------------------------------------------------------------------- lyrics
 
   property var lyrics: []
   property bool lyricsSynced: false
   property bool lyricsWordSynced: false
+  property string lyricsSource: ""
   property bool lyricsLoading: false
   property string lyricsError: ""
   property bool lyricsVisible: false
@@ -201,6 +205,7 @@ Item {
   property bool barFrameClockActive: false
   property int baseLyricsOffsetMs: 100
   property real trackLyricsNudgeSec: 0
+  property var _trackOffsets: ({})
   property int _lyricsToken: 0
   property string _lyricsTrackPath: ""
   property bool _lyricsFetchedZeroDur: false
@@ -468,8 +473,10 @@ Item {
       lyrics = []
       lyricsSynced = false
       lyricsWordSynced = false
+      lyricsSource = ""
       lyricsError = ""
       lyricsLoading = false
+      _applyTrackOffsetForCurrent()
       if (newPath !== "" && !live && (lyricsVisible || barLyricsEnabled)) {
         requestLyrics()
       }
@@ -679,7 +686,8 @@ Item {
     if (!track) return
     flash(strings.t("toast.saving"))
     sendRpc("save", {}, function(ok, result, err) {
-      if (!ok && err) flash(err)
+      if (ok) flash(strings.t("toast.saved"))
+      else if (err) flash(err)
     })
   }
 
@@ -845,7 +853,10 @@ Item {
       artist: t.artist || "",
       album: t.album || "",
       path: String(t.path),
-      duration_secs: t.duration_secs || t.duration || 0
+      album_art_url: t.album_art_url || "",
+      duration_secs: t.duration_secs || t.duration || 0,
+      stream: t.stream !== undefined ? !!t.stream : true,
+      provider_meta: t.provider_meta || null
     })
   }
 
@@ -981,6 +992,9 @@ Item {
     _browseToken += 1
     browseStack = []
     browseContext = null
+    _browseRequest = ""
+    _browseOp = ""
+    _browseParams = null
     browseTitle = Model.providerLabel(searchProvider)
     browseError = ""
     browseLoading = false
@@ -992,7 +1006,14 @@ Item {
   }
 
   function pushBrowse() {
-    browseStack = browseStack.concat([{ title: browseTitle, items: browseItems, context: browseContext }])
+    browseStack = browseStack.concat([{
+      title: browseTitle,
+      items: browseItems,
+      context: browseContext,
+      request: _browseRequest,
+      op: _browseOp,
+      params: _browseParams
+    }])
   }
 
   function browseBack() {
@@ -1006,8 +1027,23 @@ Item {
     browseTitle = previous.title
     browseItems = previous.items
     browseContext = previous.context || null
+    _browseRequest = previous.request || ""
+    _browseOp = previous.op || ""
+    _browseParams = previous.params || null
     browseError = ""
     browseLoading = false
+  }
+
+  function refreshBrowse() {
+    if (!_browseOp || browseLoading) return
+    var params = {}
+    if (_browseParams) {
+      for (var k in _browseParams) params[k] = _browseParams[k]
+    }
+    if (_browseOp === "provider.playlists" || _browseOp === "provider.tracks") {
+      params.force = true
+    }
+    startBrowse(_browseRequest, _browseOp, params)
   }
 
   function browseCategory(action) {
@@ -1023,6 +1059,9 @@ Item {
   }
 
   function startBrowse(request, operation, params) {
+    _browseRequest = String(request || "")
+    _browseOp = String(operation || "")
+    _browseParams = params ? Object.assign({}, params) : {}
     if (!connected) {
       browseLoading = false
       browseItems = []
@@ -1175,16 +1214,47 @@ Item {
     }
   }
 
+  function _trackOffsetKey(path) {
+    var p = String(path || "").trim()
+    if (!p) return ""
+    var m = p.match(/(?:youtube\.com\/watch\?(?:[^#]*&)?v=|youtu\.be\/)([A-Za-z0-9_-]{11})(?:[&#?]|$)/i)
+    if (m && m[1]) return "yt:" + m[1]
+    return p
+  }
+
+  function _applyTrackOffsetForCurrent() {
+    var k = _trackOffsetKey(track ? track.path : "")
+    if (k && _trackOffsets && _trackOffsets[k] !== undefined) {
+      var val = Number(_trackOffsets[k])
+      trackLyricsNudgeSec = isFinite(val) ? Math.round(Model.clamp(val, -15, 15) * 10) / 10 : 0
+    } else {
+      trackLyricsNudgeSec = 0
+    }
+  }
+
   function _saveLyricsNudge() {
+    var k = _trackOffsetKey(track ? track.path : "")
+    if (!k) return
+    var copy = Object.assign({}, _trackOffsets || {})
+    delete copy[k]
+    if (Math.abs(trackLyricsNudgeSec) >= 0.01) {
+      copy[k] = trackLyricsNudgeSec
+    }
+    var keys = Object.keys(copy)
+    while (keys.length > 200) {
+      var oldest = keys.shift()
+      delete copy[oldest]
+    }
+    _trackOffsets = copy
     Quickshell.execDetached([
       "sh", "-c",
-      "mkdir -p \"$HOME/.cache/omarchy-music\" && printf '%s' \"$1\" > \"$HOME/.cache/omarchy-music/lyrics_offset\"",
-      "--", String(trackLyricsNudgeSec)
+      "mkdir -p \"$HOME/.cache/omarchy-music\" && tmp=\"$HOME/.cache/omarchy-music/lyrics_offsets.json.$$.tmp\" && printf '%s' \"$1\" > \"$tmp\" && mv -f \"$tmp\" \"$HOME/.cache/omarchy-music/lyrics_offsets.json\"",
+      "--", JSON.stringify(copy)
     ])
   }
 
   function nudgeLyricsOffset(deltaSec) {
-    trackLyricsNudgeSec = Math.round(Model.clamp(trackLyricsNudgeSec + Number(deltaSec || 0), -10, 10) * 10) / 10
+    trackLyricsNudgeSec = Math.round(Model.clamp(trackLyricsNudgeSec + Number(deltaSec || 0), -15, 15) * 10) / 10
     _saveLyricsNudge()
   }
 
@@ -1196,14 +1266,16 @@ Item {
   Process {
     id: lyricsOffsetLoadProc
     running: false
-    command: ["sh", "-c", "cat \"$HOME/.cache/omarchy-music/lyrics_offset\" 2>/dev/null || true"]
+    command: ["sh", "-c", "cat \"$HOME/.cache/omarchy-music/lyrics_offsets.json\" 2>/dev/null || true"]
     stdout: StdioCollector { id: lyricsOffsetOut }
     onExited: function(code) {
       var raw = String(lyricsOffsetOut.text || "").trim()
       if (raw === "") return
-      var parsed = Number(raw)
-      if (isFinite(parsed)) {
-        root.trackLyricsNudgeSec = Math.round(Model.clamp(parsed, -10, 10) * 10) / 10
+      var parsed = null
+      try { parsed = JSON.parse(raw) } catch (e) { return }
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        root._trackOffsets = parsed
+        root._applyTrackOffsetForCurrent()
       }
     }
   }
@@ -1218,10 +1290,10 @@ Item {
     }
   }
 
-  function _cacheLyrics(path, lines, synced, wordSynced, errMsg) {
+  function _cacheLyrics(path, lines, synced, wordSynced, errMsg, source) {
     if (!path) return
     var cache = _lyricsCache || {}
-    cache[path] = { lyrics: lines, synced: synced, wordSynced: !!wordSynced, error: errMsg }
+    cache[path] = { lyrics: lines, synced: synced, wordSynced: !!wordSynced, error: errMsg, source: String(source || "") }
     var order = (_lyricsCacheOrder || []).filter(function(k) { return k !== path })
     order.push(path)
     while (order.length > 24) {
@@ -1251,6 +1323,7 @@ Item {
       lyrics = []
       lyricsSynced = false
       lyricsWordSynced = false
+      lyricsSource = ""
       lyricsLoading = false
       lyricsError = connected ? strings.t("lyrics.empty") : strings.t("error.offline")
       return
@@ -1263,12 +1336,14 @@ Item {
       lyrics = hit.lyrics || []
       lyricsSynced = !!hit.synced
       lyricsWordSynced = !!hit.wordSynced
+      lyricsSource = String(hit.source || "")
       lyricsError = String(hit.error || "")
       return
     }
     lyrics = []
     lyricsSynced = false
     lyricsWordSynced = false
+    lyricsSource = ""
     lyricsLoading = true
     lyricsError = ""
     _lyricsFetchedZeroDur = (duration <= 0)
@@ -1279,20 +1354,23 @@ Item {
         var cleaned = Model.normalizeLyrics(result.lyrics)
         var synced = Model.hasTimedLyrics(cleaned)
         var wordSynced = Model.hasWordSyncedLyrics(cleaned)
+        var src = String(result.source || "")
         var errMsg = cleaned.length > 0 ? "" : strings.t("lyrics.empty")
         root.lyrics = cleaned
         root.lyricsSynced = synced
         root.lyricsWordSynced = wordSynced
+        root.lyricsSource = src
         root.lyricsError = errMsg
-        root._cacheLyrics(curPath, cleaned, synced, wordSynced, errMsg)
+        root._cacheLyrics(curPath, cleaned, synced, wordSynced, errMsg, src)
       } else {
         root.lyrics = []
         root.lyricsSynced = false
         root.lyricsWordSynced = false
+        root.lyricsSource = ""
         var msg = String(err || strings.t("lyrics.empty"))
         if (msg.toLowerCase().indexOf("no lyrics") >= 0) {
           msg = strings.t("lyrics.empty")
-          root._cacheLyrics(curPath, [], false, false, msg)
+          root._cacheLyrics(curPath, [], false, false, msg, "")
         }
         root.lyricsError = msg
       }

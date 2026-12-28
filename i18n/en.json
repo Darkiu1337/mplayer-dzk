@@ -76,6 +76,7 @@
   "browse.recent": "Recently played",
   "browse.recentHint": "What you listened to lately",
   "browse.back": "Back",
+  "browse.refresh": "Refresh",
   "browse.loading": "Loading…",
   "browse.empty": "Nothing here.",
   "browse.trackCount": {
@@ -85,6 +86,7 @@
   "error.generic": "Could not complete the operation.",
   "error.offline": "Player backend is offline.",
   "toast.saving": "Saving track…",
+  "toast.saved": "Saved to ~/Music",
   "toast.loadingUrl": "Loading URL…",
   "toast.queued": "Added to the queue.",
   "toast.playing": "Playing now.",

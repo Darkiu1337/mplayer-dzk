@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from typing import Any, Callable
 
@@ -218,8 +219,14 @@ if _HAS_DBUS:
             track = snap.get("track") or {}
             dur_us = int(float(snap.get("duration") or 0) * 1_000_000)
             pos_us = self._live_position_us()
+            path_str = str(track.get("path") or "")
+            tid = (
+                "/org/mpris/MediaPlayer2/track/" + hashlib.sha1(path_str.encode("utf-8")).hexdigest()[:16]
+                if path_str
+                else "/org/mpris/MediaPlayer2/track/0"
+            )
             meta: dict[str, Any] = {
-                "mpris:trackid": dbus.ObjectPath("/org/mpris/MediaPlayer2/track/0"),
+                "mpris:trackid": dbus.ObjectPath(tid),
                 "mpris:length": dbus.Int64(max(0, dur_us)),
                 "xesam:title": dbus.String(str(track.get("title") or "")),
                 "xesam:artist": dbus.Array([dbus.String(str(track.get("artist") or ""))], signature="s"),

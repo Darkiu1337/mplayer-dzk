@@ -84,8 +84,27 @@ Item {
       }
 
       Button {
-        id: playAllButton
+        id: refreshButton
         anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        visible: !!(root.service && root.service.browseStack.length > 0)
+        enabled: !root.loading
+        iconText: "󰑐"
+        bordered: false
+        focusable: false
+        radius: root.controlRadius
+        foreground: root.secondaryForeground
+        accent: root.accent
+        horizontalPadding: Style.space(6)
+        verticalPadding: Style.space(4)
+        tooltipText: root.strings.t("browse.refresh")
+        onClicked: if (root.service && root.service.refreshBrowse) root.service.refreshBrowse()
+      }
+
+      Button {
+        id: playAllButton
+        anchors.right: refreshButton.visible ? refreshButton.left : parent.right
+        anchors.rightMargin: refreshButton.visible ? Style.space(2) : 0
         anchors.verticalCenter: parent.verticalCenter
         visible: !!(root.service && root.service.browseCanPlayAll && root.service.browseCanPlayAll())
         iconText: "󰐊"
@@ -105,8 +124,8 @@ Item {
       Text {
         anchors.left: backButton.visible ? backButton.right : parent.left
         anchors.leftMargin: backButton.visible ? Style.space(6) : 0
-        anchors.right: playAllButton.visible ? playAllButton.left : parent.right
-        anchors.rightMargin: playAllButton.visible ? Style.space(6) : 0
+        anchors.right: playAllButton.visible ? playAllButton.left : (refreshButton.visible ? refreshButton.left : parent.right)
+        anchors.rightMargin: (playAllButton.visible || refreshButton.visible) ? Style.space(6) : 0
         anchors.verticalCenter: parent.verticalCenter
         textFormat: Text.PlainText
         text: root.service && root.service.browseTitle !== ""

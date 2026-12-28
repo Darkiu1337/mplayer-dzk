@@ -70,6 +70,8 @@ class MusicDaemon:
         self._current_track: dict[str, Any] | None = None
         self._playlist_name: str = ""
         self._shuffle: bool = False
+        self._shuffle_history: list[str] = []
+        self._shuffle_played: set[str] = set()
         self._repeat: str = "Off"  # Off | All | One
         self._resolving: bool = False
         self._load_gen: int = 0
@@ -382,6 +384,10 @@ class MusicDaemon:
 
     # --------------------------------------------------------- playback core
 
+    def _reset_shuffle_state_locked(self) -> None:
+        self._shuffle_history.clear()
+        self._shuffle_played.clear()
+
     def _prefetch_neighbors(self) -> None:
         with self._state_lock:
             targets: list[dict[str, Any]] = []
@@ -403,6 +409,7 @@ class MusicDaemon:
                     title=str(t.get("title") or ""),
                     track_path=p,
                     duration=float(t.get("duration_secs") or 0),
+                    album=str(t.get("album") or ""),
                 )
 
     def _play_track_obj(
@@ -607,8 +614,28 @@ class MusicDaemon:
                 self._mpv.stop()
                 return
             if self._shuffle and len(self._queue) > 1:
-                choices = [i for i in range(len(self._queue)) if i != self._index]
+                cur_path = ""
+                if 0 <= self._index < len(self._queue):
+                    cur_path = str(self._queue[self._index].get("path") or "")
+                elif self._current_track:
+                    cur_path = str(self._current_track.get("path") or "")
+                if cur_path:
+                    self._shuffle_history.append(cur_path)
+                    if len(self._shuffle_history) > 100:
+                        self._shuffle_history = self._shuffle_history[-100:]
+                    self._shuffle_played.add(cur_path)
+                choices = [
+                    i
+                    for i, t in enumerate(self._queue)
+                    if i != self._index and str(t.get("path") or "") not in self._shuffle_played
+                ]
+                if not choices:
+                    self._shuffle_played = {cur_path} if cur_path else set()
+                    choices = [i for i in range(len(self._queue)) if i != self._index]
                 self._index = random.choice(choices)
+                chosen_path = str(self._queue[self._index].get("path") or "")
+                if chosen_path:
+                    self._shuffle_played.add(chosen_path)
             elif self._index + 1 < len(self._queue):
                 self._index += 1
             elif self._repeat == "All":
@@ -652,6 +679,19 @@ class MusicDaemon:
                 return
             if not self._queue:
                 return
+            if self._shuffle and self._shuffle_history:
+                path_to_idx = {str(t.get("path") or ""): i for i, t in enumerate(self._queue)}
+                found_idx: int | None = None
+                while self._shuffle_history:
+                    prev_path = self._shuffle_history.pop()
+                    if prev_path in path_to_idx:
+                        found_idx = path_to_idx[prev_path]
+                        break
+                if found_idx is not None:
+                    self._index = found_idx
+                    track = self._queue[self._index]
+                    self._play_track_obj(track)
+                    return
             if self._index > 0:
                 self._index -= 1
             elif self._repeat == "All":
@@ -777,6 +817,8 @@ class MusicDaemon:
         if op == "shuffle":
             with self._state_lock:
                 self._shuffle = not self._shuffle
+                if not self._shuffle:
+                    self._reset_shuffle_state_locked()
             self._emit_state()
             self._save_state_async()
             return {"ok": True}
@@ -839,6 +881,7 @@ class MusicDaemon:
                     with self._state_lock:
                         self._queue = tracks
                         self._index = 0
+                        self._reset_shuffle_state_locked()
                         self._playlist_name = "url"
                         self._playlist_rev += 1
                     self._play_track_obj(tracks[0])
@@ -849,6 +892,7 @@ class MusicDaemon:
             with self._state_lock:
                 self._queue = [meta]
                 self._index = 0
+                self._reset_shuffle_state_locked()
                 self._playlist_name = "url"
                 self._playlist_rev += 1
             self._play_track_obj(meta)
@@ -879,6 +923,7 @@ class MusicDaemon:
         if op == "queue.remove":
             idx = int(p.get("index", -1))
             stop_needed = False
+            play_replacement: dict[str, Any] | None = None
             with self._state_lock:
                 if 0 <= idx < len(self._queue):
                     self._queue.pop(idx)
@@ -891,9 +936,16 @@ class MusicDaemon:
                             stop_needed = True
                         else:
                             self._index = min(self._index, len(self._queue) - 1)
+                            replacement = self._queue[self._index]
+                            if self._mpv.state in ("playing", "paused") or self._resolving:
+                                play_replacement = replacement
+                            else:
+                                self._current_track = replacement
                     self._playlist_rev += 1
             if stop_needed:
                 self.op_stop()
+            elif play_replacement is not None:
+                self._play_track_obj(play_replacement)
             else:
                 self._emit_state()
             self._save_state_async()
@@ -922,6 +974,7 @@ class MusicDaemon:
                 self._queue = []
                 self._index = -1
                 self._current_track = None
+                self._reset_shuffle_state_locked()
                 self._playlist_rev += 1
             self.op_stop()
             self._save_state_async()
@@ -955,6 +1008,7 @@ class MusicDaemon:
             with self._state_lock:
                 self._queue = [dict(track)]
                 self._index = 0
+                self._reset_shuffle_state_locked()
                 self._playlist_name = "ytmusic:radio"
                 self._playlist_rev += 1
             self._play_track_obj(track)
@@ -986,7 +1040,7 @@ class MusicDaemon:
             return {"tracks": page, "total": len(tracks), "has_more": has_more}
 
         if op == "provider.playlists":
-            pls = list(self._ytm.playlists())
+            pls = list(self._ytm.playlists(force=bool(p.get("force"))))
             with self._state_lock:
                 fav_count = len(self._favorites)
             if fav_count > 0:
@@ -999,7 +1053,7 @@ class MusicDaemon:
                 with self._state_lock:
                     tracks = [self._annotate_track(t, i) for i, t in enumerate(self._favorites)]
                 return {"tracks": tracks, "total": len(tracks)}
-            tracks = self._ytm.playlist_tracks(pid)
+            tracks = self._ytm.playlist_tracks(pid, force=bool(p.get("force")))
             return {"tracks": [self._annotate_track(t, i) for i, t in enumerate(tracks)], "total": len(tracks)}
 
         if op == "provider.load":
@@ -1016,6 +1070,7 @@ class MusicDaemon:
             with self._state_lock:
                 self._queue = tracks
                 self._index = idx
+                self._reset_shuffle_state_locked()
                 self._playlist_name = f"ytmusic:{pid}"
                 self._playlist_rev += 1
             self._play_track_obj(tracks[idx])
@@ -1034,16 +1089,17 @@ class MusicDaemon:
                 raise ValueError("no lyrics found")
             if dur <= 0:
                 dur = float(track.get("duration_secs") or 0)
-            lines = self._lyrics.lookup(
+            lines, source = self._lyrics.lookup_with_meta(
                 artist=str(track.get("artist") or ""),
                 title=str(track.get("title") or ""),
                 track_path=str(track.get("path") or ""),
                 duration=dur,
+                album=str(track.get("album") or ""),
                 force=bool(p.get("force")),
             )
             if not lines:
                 raise ValueError("no lyrics found")
-            return {"lyrics": lines}
+            return {"lyrics": lines, "source": source}
 
         raise ValueError(f"unknown operation: {op}")
 

@@ -688,6 +688,7 @@ BarWidget {
           property var wordPixelSegs: []
           property real wordSegTotalWidth: 0
           property real sungWidth: root.demo ? (lyricBox.rawTextWidth * root.demoLyricProgress) : 0
+          property double _lastPosPushMs: 0
           property int _lastSyncedIdx: -2
           property string _lastSyncedText: ""
 
@@ -716,7 +717,7 @@ BarWidget {
               var x1 = lyricFontMetrics.advanceWidth(prefix)
               var ws = Number(w.start || startFallback)
               var we = Number(w.end || ws)
-              segs.push({ start: ws, end: we, xStart: x0, xEnd: x1 })
+              segs.push({ start: ws, end: we, xStart: x0, xEnd: x1, bg: !!w.bg, textLen: txt.trim().length })
             }
             // Keep segments in lyricFontMetrics space so QML binding-order delays on
             // lyricBox.rawTextWidth never stretch/compress word bounds to the previous line.
@@ -724,7 +725,7 @@ BarWidget {
             wordPixelSegs = segs
           }
 
-          function updateLyricFrame(dtSec) {
+          function updateLyricFrame(dtSec, exactPosOverride) {
             if (root.demo) {
               sungWidth = Math.max(0, lyricBox.rawTextWidth * root.demoLyricProgress)
               return
@@ -743,7 +744,8 @@ BarWidget {
             var nextStart = (idx + 1 < lines.length)
               ? Number(lines[idx + 1].start || 0)
               : (root.duration > Number(line.start || 0) ? root.duration : 0)
-            var pos = root.player.exactPosition() + root.player.effectiveLyricsOffsetSec
+            var basePos = exactPosOverride !== undefined ? exactPosOverride : root.player.exactPosition()
+            var pos = basePos + root.player.effectiveLyricsOffsetSec
             var rawW = lyricBox.rawTextWidth
             var px = 0
             if (wordPixelSegs && wordPixelSegs.length > 0 && wordSegTotalWidth > 0) {
@@ -801,9 +803,28 @@ BarWidget {
             }
             onTriggered: {
               if (root.player && root.player.playing && !root.player.scrubbing && !root.player.audioBuffering) {
-                root.player.position = root.player.exactPosition()
+                var exactPos = root.player.exactPosition()
+                var nowMs = Date.now()
+                var shouldPush = root.player.panelVisible || (nowMs - barLyricText._lastPosPushMs >= 200)
+                if (!shouldPush && root.player.lyricsSynced && root.player.lyrics && root.player.lyrics.length > 0) {
+                  var effPos = exactPos + root.player.effectiveLyricsOffsetSec
+                  var nextIdx = Model.findActiveLyricIndex(root.player.lyrics, effPos)
+                  if (nextIdx !== root.liveLyricIndex) {
+                    shouldPush = true
+                  } else if (nextIdx >= 0 && root.liveLyric !== "") {
+                    var curLine = root.player.lyrics[nextIdx]
+                    var curEnd = curLine ? Number(curLine.end || 0) : 0
+                    if (curEnd > 0 && effPos > curEnd + 1.2) shouldPush = true
+                  }
+                }
+                if (shouldPush) {
+                  barLyricText._lastPosPushMs = nowMs
+                  root.player.position = exactPos
+                }
+                barLyricText.updateLyricFrame(frameTime, exactPos)
+              } else {
+                barLyricText.updateLyricFrame(frameTime)
               }
-              barLyricText.updateLyricFrame(frameTime)
             }
           }
 
@@ -829,7 +850,7 @@ BarWidget {
 
           SequentialAnimation {
             id: lyricFade
-            NumberAnimation { target: lyricClip; property: "opacity"; from: 0.35; to: 1.0; duration: Style.duration(160); easing.type: Easing.OutCubic }
+            NumberAnimation { target: lyricClip; property: "opacity"; from: 0.55; to: 1.0; duration: Style.duration(90); easing.type: Easing.OutCubic }
           }
         }
 
