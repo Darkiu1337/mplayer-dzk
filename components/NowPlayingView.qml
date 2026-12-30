@@ -940,8 +940,8 @@ Item {
               horizontalPadding: Style.space(4)
               verticalPadding: Style.space(2)
               tooltipText: root.strings.t("lyrics.syncEarlier")
-              onClicked: if (root.service) root.service.nudgeLyricsOffset(-0.2)
-              onRightClicked: if (root.service) root.service.nudgeLyricsOffset(-1.0)
+              onClicked: if (root.service) root.service.nudgeLyricsOffset(-0.1)
+              onRightClicked: if (root.service) root.service.nudgeLyricsOffset(-0.5)
             }
 
             Button {
@@ -977,8 +977,8 @@ Item {
               horizontalPadding: Style.space(4)
               verticalPadding: Style.space(2)
               tooltipText: root.strings.t("lyrics.syncLater")
-              onClicked: if (root.service) root.service.nudgeLyricsOffset(0.2)
-              onRightClicked: if (root.service) root.service.nudgeLyricsOffset(1.0)
+              onClicked: if (root.service) root.service.nudgeLyricsOffset(0.1)
+              onRightClicked: if (root.service) root.service.nudgeLyricsOffset(0.5)
             }
           }
 
@@ -1203,8 +1203,8 @@ Item {
                 if (!lyricLine.canSeek || !root.service) return
                 root.userScrolledLyrics = false
                 manualScrollCooldown.stop()
-                var nudge = root.service ? Number(root.service.trackLyricsNudgeSec || 0) : 0
-                root.service.seekTo(Math.max(0, Number(lyricLine.modelData.start || 0) - nudge))
+                var effOff = root.service ? Number(root.service.effectiveLyricsOffsetSec || 0) : 0
+                root.service.seekTo(Math.max(0, Number(lyricLine.modelData.start || 0) - effOff))
               }
             }
           }

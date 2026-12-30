@@ -49,7 +49,7 @@ BarWidget {
   readonly property bool autoHideControls: setting("autoHideControls", true) === true
   readonly property bool showBarLyrics: setting("showBarLyrics", true) === true
   readonly property int maxBarLyricWidth: Math.max(120, Number(setting("maxBarLyricWidth", 380)))
-  readonly property int lyricsOffsetMs: Number(setting("lyricsOffsetMs", 100))
+  readonly property int lyricsOffsetMs: Number(setting("lyricsOffsetMs", 0))
   readonly property bool showProgress: setting("showProgress", true) === true
   readonly property bool showEqualizer: setting("showEqualizer", true) === true
   readonly property bool hideWhenIdle: setting("hideWhenIdle", false) === true
@@ -813,8 +813,11 @@ BarWidget {
                     shouldPush = true
                   } else if (nextIdx >= 0 && root.liveLyric !== "") {
                     var curLine = root.player.lyrics[nextIdx]
-                    var curEnd = curLine ? Number(curLine.end || 0) : 0
-                    if (curEnd > 0 && effPos > curEnd + 1.2) shouldPush = true
+                    var nxtStart = (nextIdx + 1 < root.player.lyrics.length)
+                      ? Number(root.player.lyrics[nextIdx + 1].start || 0)
+                      : 0
+                    var clearAt = Model.lineClearAt(curLine, nxtStart)
+                    if (clearAt > 0 && effPos > clearAt) shouldPush = true
                   }
                 }
                 if (shouldPush) {
@@ -841,6 +844,14 @@ BarWidget {
             target: root.player
             ignoreUnknownSignals: true
             function onLyricsChanged() { barLyricText.syncLyricAnim(true) }
+            function onEffectiveLyricsOffsetSecChanged() { barLyricText.updateLyricFrame(0) }
+          }
+
+          Connections {
+            target: lyricBox
+            function onRawTextWidthChanged() {
+              if (!lyricFrameAnim.running) barLyricText.updateLyricFrame(0)
+            }
           }
 
           onCanScrollChanged: {

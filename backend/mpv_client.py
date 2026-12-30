@@ -135,6 +135,11 @@ class MpvClient:
         self._last_emitted_mono: float = 0.0
         self._sync_next_pos: bool = False
         self._awaiting_audio_advance: bool = False
+        self._restart_pos: float = 0.0
+        self._seek_landed_pos: float | None = None
+        self._active_entry_id: int | None = None
+        self._pending_load_req_id: int | None = None
+        self._awaiting_entry_id: bool = False
         self.epoch: int = 0  # increments on every track load/stop; tags position events
 
         self.duration: float = 0.0
@@ -334,16 +339,18 @@ class MpvClient:
             except OSError:
                 pass
 
-    def _send_async(self, command: list[Any]) -> None:
+    def _send_async(self, command: list[Any]) -> int:
         with self._lock:
             if not self._sock:
-                return
+                return 0
             self._req_id += 1
-            payload = (json.dumps({"command": command, "request_id": self._req_id}) + "\n").encode("utf-8")
+            rid = self._req_id
+            payload = (json.dumps({"command": command, "request_id": rid}) + "\n").encode("utf-8")
             try:
                 self._sock.sendall(payload)
             except OSError:
-                pass
+                return 0
+            return rid
 
     def _reader_loop(self) -> None:
         buf = b""
@@ -387,8 +394,15 @@ class MpvClient:
     def _handle_mpv_msg(self, msg: dict[str, Any]) -> None:
         rid = msg.get("request_id")
         if rid is not None and "error" in msg:
+            rid_int = int(rid)
             with self._lock:
-                pair = self._pending.get(int(rid))
+                if self._pending_load_req_id is not None and rid_int == self._pending_load_req_id:
+                    self._pending_load_req_id = None
+                    data = msg.get("data")
+                    if isinstance(data, dict) and data.get("playlist_entry_id") is not None:
+                        self._active_entry_id = int(data["playlist_entry_id"])
+                        self._awaiting_entry_id = False
+                pair = self._pending.get(rid_int)
             if pair:
                 ev, holder = pair
                 holder.update(msg)
@@ -398,6 +412,15 @@ class MpvClient:
         event = msg.get("event")
         now = time.monotonic()
 
+        if event == "start-file":
+            eid = msg.get("playlist_entry_id")
+            if eid is not None:
+                with self._lock:
+                    if self._awaiting_entry_id or self._active_entry_id is None:
+                        self._active_entry_id = int(eid)
+                        self._awaiting_entry_id = False
+            return
+
         if event == "property-change":
             name = msg.get("name")
             val = msg.get("data")
@@ -406,41 +429,51 @@ class MpvClient:
 
             with self._lock:
                 if name == "time-pos":
-                    # Ignore time-pos updates while a new file is loading or while a
-                    # seek is in flight: mpv can still deliver queued events from the
-                    # old playback position, which must never overwrite the reset clock.
-                    if val is not None and not self._loading and not self.seeking:
+                    if val is not None and not self._loading:
                         new_pos = max(0.0, float(val))
-                        prev_pos = self._pos_value
-                        self._pos_value = new_pos
-                        clock_live = self._is_clock_running_locked()
-                        self._pos_mono = now if clock_live else 0.0
+                        if self.seeking:
+                            # Capture mpv's exact landed seek position while seeking=True
+                            # so playback-restart (and paused seeks) use the real position.
+                            self._seek_landed_pos = new_pos
+                        else:
+                            prev_pos = self._pos_value
+                            self._pos_value = new_pos
+                            clock_live = self._is_clock_running_locked()
+                            self._pos_mono = now if clock_live else 0.0
 
-                        if clock_live:
-                            if self._sync_next_pos:
-                                # Re-anchor immediately on first frame after load/seek/unpause.
-                                # If audio starts at 0.000 before PipeWire drains, keep
-                                # _awaiting_audio_advance so we also lock on the first >0 frame.
-                                self._sync_next_pos = False
-                                if new_pos < 0.02:
-                                    self._awaiting_audio_advance = True
-                                self._last_emitted_pos = new_pos
-                                self._last_emitted_mono = now
-                                pos_sync = (new_pos, True, self.epoch)
-                            elif self._awaiting_audio_advance and new_pos > prev_pos + 0.005:
-                                self._awaiting_audio_advance = False
-                                self._last_emitted_pos = new_pos
-                                self._last_emitted_mono = now
-                                pos_sync = (new_pos, True, self.epoch)
-                            else:
-                                # Drift detection vs what QML currently interpolates!
-                                age = now - self._last_emitted_mono if self._last_emitted_mono > 0 else 99.0
-                                predicted = self._last_emitted_pos + max(0.0, age) * self.speed
-                                drift = abs(new_pos - predicted)
-                                if drift >= 0.045 or age >= 1.0:
+                            if clock_live:
+                                if self._sync_next_pos:
+                                    # Re-anchor immediately on first frame after load/seek/unpause.
+                                    # Keep _awaiting_audio_advance if PipeWire hasn't drained yet
+                                    # so we lock tightly on the first real advancing frame too.
+                                    self._sync_next_pos = False
+                                    if abs(new_pos - self._restart_pos) < 0.025:
+                                        self._awaiting_audio_advance = True
+                                    else:
+                                        self._awaiting_audio_advance = False
                                     self._last_emitted_pos = new_pos
                                     self._last_emitted_mono = now
-                                    pos_sync = (new_pos, drift >= 0.35, self.epoch)
+                                    pos_sync = (new_pos, True, self.epoch)
+                                elif self._awaiting_audio_advance and new_pos > prev_pos + 0.005:
+                                    self._awaiting_audio_advance = False
+                                    self._last_emitted_pos = new_pos
+                                    self._last_emitted_mono = now
+                                    pos_sync = (new_pos, True, self.epoch)
+                                else:
+                                    # Tight drift detection vs what QML currently interpolates.
+                                    age = now - self._last_emitted_mono if self._last_emitted_mono > 0 else 99.0
+                                    predicted = self._last_emitted_pos + max(0.0, age) * self.speed
+                                    drift = abs(new_pos - predicted)
+                                    if drift >= 0.025 or age >= 0.5:
+                                        self._last_emitted_pos = new_pos
+                                        self._last_emitted_mono = now
+                                        pos_sync = (new_pos, drift >= 0.20, self.epoch)
+                            elif self._sync_next_pos:
+                                # Paused seek landed: push exact position so UI & lyrics match.
+                                self._sync_next_pos = False
+                                self._last_emitted_pos = new_pos
+                                self._last_emitted_mono = now
+                                pos_sync = (new_pos, True, self.epoch)
 
                 elif name == "duration":
                     if val is not None and float(val) > 0:
@@ -460,14 +493,16 @@ class MpvClient:
                     if not self.idle_active and not self._loading:
                         new_state = "paused" if paused else "playing"
                         self._user_paused = paused
+                        if paused:
+                            self._pos_value = self.current_position()
+                            self._pos_mono = 0.0
+                        else:
+                            # Anchor when mpv actually confirms unpause (not before PipeWire uncorks).
+                            self._restart_pos = self._pos_value
+                            self._pos_mono = now if not self.core_idle else 0.0
+                            self._sync_next_pos = True
+                            self._awaiting_audio_advance = True
                         if new_state != self.state:
-                            # Freeze or resume clock anchor cleanly
-                            if paused:
-                                self._pos_value = self.current_position()
-                                self._pos_mono = 0.0
-                            else:
-                                self._pos_mono = now
-                                self._sync_next_pos = True
                             self.state = new_state
                             notify_state = True
 
@@ -485,8 +520,10 @@ class MpvClient:
                         self._pos_value = self.current_position()
                         self._pos_mono = 0.0
                     elif self._is_clock_running_locked():
+                        self._restart_pos = self._pos_value
                         self._pos_mono = now
                         self._sync_next_pos = True
+                        self._awaiting_audio_advance = True
                     if prev != self.core_idle and not self._loading:
                         notify_state = True
 
@@ -497,8 +534,10 @@ class MpvClient:
                         self._pos_value = self.current_position()
                         self._pos_mono = 0.0
                     elif self._is_clock_running_locked():
+                        self._restart_pos = self._pos_value
                         self._pos_mono = now
                         self._sync_next_pos = True
+                        self._awaiting_audio_advance = True
                     if prev != self.paused_for_cache:
                         notify_state = True
 
@@ -507,6 +546,14 @@ class MpvClient:
                     self.seeking = bool(val)
                     if self.seeking:
                         self._pos_mono = 0.0
+                    elif self._seek_landed_pos is not None:
+                        self._pos_value = self._seek_landed_pos
+                        self._seek_landed_pos = None
+                        if not self._is_clock_running_locked():
+                            self._sync_next_pos = False
+                            self._last_emitted_pos = self._pos_value
+                            self._last_emitted_mono = now
+                            pos_sync = (self._pos_value, True, self.epoch)
                     if prev != self.seeking and self.seeking:
                         notify_state = True
 
@@ -527,13 +574,17 @@ class MpvClient:
         elif event == "playback-restart":
             # Exact moment audio begins/resumes after load or seek!
             with self._lock:
+                if self._seek_landed_pos is not None:
+                    self._pos_value = self._seek_landed_pos
+                    self._seek_landed_pos = None
                 self._loading = False
                 self.seeking = False
                 self.paused_for_cache = False
                 self.core_idle = False
                 self.idle_active = False
+                self._restart_pos = self._pos_value
                 self._sync_next_pos = True
-                self._awaiting_audio_advance = self._pos_value < 0.05
+                self._awaiting_audio_advance = not self._user_paused
                 self._stream_error = ""
                 if self._user_paused:
                     self.state = "paused"
@@ -547,9 +598,15 @@ class MpvClient:
 
         elif event == "end-file":
             reason = str(msg.get("reason") or "")
+            ev_eid = msg.get("playlist_entry_id")
             premature = False
             resume_pos = 0.0
             with self._lock:
+                # Ignore stale end-file events from a previous track after prepare_load/load_url!
+                if self._awaiting_entry_id:
+                    return
+                if self._active_entry_id is not None and ev_eid is not None and int(ev_eid) != self._active_entry_id:
+                    return
                 loading = self._loading
                 cur_pos = self.current_position()
                 dur = self.duration
@@ -610,12 +667,17 @@ class MpvClient:
         with self._lock:
             self.epoch += 1
             self._loading = True
+            self._active_entry_id = None
+            self._pending_load_req_id = None
+            self._awaiting_entry_id = True
+            self._seek_landed_pos = None
             self._user_paused = False
             self.core_idle = True
             self._pos_value = start
+            self._restart_pos = start
             self._pos_mono = 0.0
             self._sync_next_pos = True
-            self._awaiting_audio_advance = start < 0.05
+            self._awaiting_audio_advance = True
             self.seeking = False
             self.paused_for_cache = False
             self._stream_error = ""
@@ -631,12 +693,17 @@ class MpvClient:
         with self._lock:
             self.epoch += 1
             self._loading = True
+            self._active_entry_id = None
+            self._pending_load_req_id = None
+            self._awaiting_entry_id = True
+            self._seek_landed_pos = None
             self._user_paused = False
             self.core_idle = True
             self._pos_value = start
+            self._restart_pos = start
             self._pos_mono = 0.0
             self._sync_next_pos = True
-            self._awaiting_audio_advance = start < 0.05
+            self._awaiting_audio_advance = True
             self.seeking = False
             self.paused_for_cache = False
             self._stream_error = ""
@@ -644,22 +711,28 @@ class MpvClient:
             self.idle_active = False
         self._send_async(["set_property", "pause", False])
         if start > 0.5:
-            self._send_async(["loadfile", media_url, "replace", -1, {"start": f"{start:.3f}"}])
+            rid = self._send_async(["loadfile", media_url, "replace", -1, {"start": f"{start:.3f}"}])
         else:
-            self._send_async(["loadfile", media_url, "replace"])
+            rid = self._send_async(["loadfile", media_url, "replace"])
+        with self._lock:
+            if rid:
+                self._pending_load_req_id = rid
         self._on_state_change()
 
     def set_pause(self, paused: bool) -> None:
         if not self.is_running():
             return
-        now = time.monotonic()
         with self._lock:
             self._user_paused = bool(paused)
             self._pos_value = self.current_position()
             self.state = "paused" if paused else "playing"
-            self._pos_mono = 0.0 if paused else now
+            # On resume, keep _pos_mono frozen until mpv confirms unpause/core-idle=False
+            # so QML does not run ahead during PipeWire uncork and snap backwards.
+            self._pos_mono = 0.0
             if not paused:
+                self._restart_pos = self._pos_value
                 self._sync_next_pos = True
+                self._awaiting_audio_advance = True
         self._send_async(["set_property", "pause", paused])
         self._on_state_change()
 
@@ -667,9 +740,14 @@ class MpvClient:
         with self._lock:
             self.epoch += 1
             self._loading = False
+            self._active_entry_id = None
+            self._pending_load_req_id = None
+            self._awaiting_entry_id = False
+            self._seek_landed_pos = None
             self._user_paused = False
             self.state = "stopped"
             self._pos_value = 0.0
+            self._restart_pos = 0.0
             self._pos_mono = 0.0
             self._sync_next_pos = False
             self._awaiting_audio_advance = False
@@ -690,9 +768,12 @@ class MpvClient:
             if self.duration > 0:
                 target = min(self.duration, target)
             self._pos_value = target
+            self._restart_pos = target
+            self._seek_landed_pos = None
             self._pos_mono = 0.0
             self.seeking = True
             self._sync_next_pos = True
+            self._awaiting_audio_advance = not self._user_paused
         self._send_async(["seek", float(delta), "relative+exact"])
         self._on_state_change()
 
@@ -704,9 +785,12 @@ class MpvClient:
             if self.duration > 0:
                 t = min(self.duration, t)
             self._pos_value = t
+            self._restart_pos = t
+            self._seek_landed_pos = None
             self._pos_mono = 0.0
             self.seeking = True
             self._sync_next_pos = True
+            self._awaiting_audio_advance = not self._user_paused
         self._send_async(["seek", t, "absolute+exact"])
         self._on_state_change()
 

@@ -384,6 +384,18 @@ class YTMusicClient:
                         ).strip()
                         if " • " in artist:
                             artist = artist.split(" • ", 1)[0].strip()
+                        album = ""
+                        long_byline = "".join(
+                            str(x.get("text") or "") for x in ((r.get("longBylineText") or {}).get("runs") or [])
+                        ).strip()
+                        if " • " in long_byline:
+                            parts = [p.strip() for p in long_byline.split("•") if p.strip()]
+                            if len(parts) >= 2:
+                                cand_alb = parts[1]
+                                if not re.match(r"^(?:19|20)\d{2}$", cand_alb) and not re.search(
+                                    r"\b(views|plays)\b", cand_alb, re.I
+                                ):
+                                    album = cand_alb
                         dur_text = "".join(
                             str(x.get("text") or "") for x in ((r.get("lengthText") or {}).get("runs") or [])
                         ).strip()
@@ -393,7 +405,7 @@ class YTMusicClient:
                                 {
                                     "title": title,
                                     "artist": artist,
-                                    "album": "",
+                                    "album": album,
                                     "path": f"https://music.youtube.com/watch?v={vid}",
                                     "album_art_url": _best_thumb(thumbs, vid),
                                     "duration_secs": parse_clock_duration(dur_text),
@@ -692,13 +704,24 @@ class YTMusicClient:
                     return int(v)
         return None
 
+    def _extract_url_client(self, url: str) -> str:
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            return str((qs.get("c") or [""])[0])
+        except Exception:
+            return ""
+
     def _probe_stream_url(
         self, url: str, headers: dict[str, str], expected_len: int | None = None
     ) -> str:
-        """Probe start AND tail byte ranges on a resolved CDN URL.
+        """Probe CDN URL for full-range access (detecting YouTube byte-capped URLs).
+
+        When expected_len (clen) is known, probes the tail byte range first (1 request
+        on healthy YouTube URLs instead of 2!), falling back to a head probe only when
+        the tail fails so we can still distinguish byte-capped ("head_ok") from dead ("fail").
 
         Returns:
-          "ok"       - both head and tail (when rangeable/known) return 200/206
+          "ok"       - full range is accessible (or non-rangeable 200 stream)
           "head_ok"  - head returned 206, but tail failed (YouTube byte-capped URL!)
           "fail"     - head failed (403/network error)
         """
@@ -711,12 +734,39 @@ class YTMusicClient:
             base_hdrs["Referer"] = headers["Referer"]
 
         total_len = expected_len if (expected_len and expected_len > 0) else None
+
+        # Fast path: when clen is known (>64 KiB), probe the tail directly first.
+        # A 206 on the last 1 KiB guarantees the URL is NOT byte-capped in a single RTT!
+        if total_len is not None and total_len > 65536:
+            tail_start = max(0, total_len - 1024)
+            tail_hdrs = dict(base_hdrs)
+            tail_hdrs["Range"] = f"bytes={tail_start}-{total_len - 1}"
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=tail_hdrs, method="GET"), timeout=5.0) as resp:
+                    if resp.status in (200, 206):
+                        return "ok"
+            except urllib.error.HTTPError:
+                pass
+            except Exception:
+                pass
+            # Tail failed: check head to classify head_ok vs fail.
+            head_hdrs = dict(base_hdrs)
+            head_hdrs["Range"] = "bytes=0-1023"
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=head_hdrs, method="GET"), timeout=5.0) as resp:
+                    if resp.status == 200:
+                        return "ok"
+                    if resp.status == 206:
+                        return "head_ok"
+                    return "fail"
+            except Exception:
+                return "fail"
+
         head_hdrs = dict(base_hdrs)
         head_hdrs["Range"] = "bytes=0-1023"
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=head_hdrs, method="GET"), timeout=5.0) as resp:
                 if resp.status == 200:
-                    # Non-rangeable stream (live radio / plain HTTP)
                     return "ok"
                 if resp.status != 206:
                     return "fail"
@@ -728,8 +778,6 @@ class YTMusicClient:
         except Exception:
             return "fail"
 
-        # Verify tail byte range so YouTube's probabilistic ~1.1 MiB / ~60s 403 cap
-        # is caught immediately before caching or handing the URL to mpv.
         if total_len is not None and total_len > 65536:
             tail_start = max(0, total_len - 1024)
             tail_hdrs = dict(base_hdrs)
@@ -747,7 +795,7 @@ class YTMusicClient:
         return "ok"
 
     def _pick_working_format(
-        self, info: dict[str, Any]
+        self, info: dict[str, Any], *, expected_clen: int | None = None
     ) -> tuple[tuple[str, float, dict[str, str]] | None, tuple[str, float, dict[str, str]] | None]:
         """Return (fully_ok_candidate, head_only_fallback_candidate)."""
         dur = float(info.get("duration") or 0)
@@ -763,7 +811,8 @@ class YTMusicClient:
                 (primary_url, {str(k): str(v) for k, v in hdrs.items()}, self._extract_expected_clen(primary_url, info))
             )
 
-        # 2. Fallback audio-only HTTPS formats sorted by preference (non-TVHTML5 first, highest abr)
+        # 2. Fallback audio-only HTTPS formats sorted by preference (matching clen first if refreshing,
+        # then non-TVHTML5, then highest abr)
         fmts = info.get("formats") or []
         aud_fmts = [
             f for f in fmts
@@ -775,6 +824,7 @@ class YTMusicClient:
         ]
         aud_fmts.sort(
             key=lambda f: (
+                1 if (expected_clen and self._extract_expected_clen(str(f.get("url") or ""), f) == expected_clen) else 0,
                 0 if "c=TVHTML5" in str(f.get("url") or "") else 1,
                 float(f.get("abr") or f.get("tbr") or 0),
             ),
@@ -787,17 +837,29 @@ class YTMusicClient:
                 hdrs = f.get("http_headers") if isinstance(f.get("http_headers"), dict) else {}
                 candidates.append((u, {str(k): str(v) for k, v in hdrs.items()}, self._extract_expected_clen(u, f)))
 
+        if expected_clen:
+            # Prefer exact-clen candidate first when refreshing an active stream mid-song.
+            candidates.sort(key=lambda c: 1 if c[2] == expected_clen else 0, reverse=True)
+
         head_fallback: tuple[str, float, dict[str, str]] | None = None
-        for u, hdrs, clen in candidates[:4]:
+        capped_clients: set[str] = set()
+        for u, hdrs, clen in candidates[:5]:
+            client_tok = self._extract_url_client(u)
+            if client_tok and client_tok in capped_clients:
+                continue
             verdict = self._probe_stream_url(u, hdrs, expected_len=clen)
             if verdict == "ok":
                 return (u, dur, hdrs), head_fallback
-            if verdict == "head_ok" and head_fallback is None:
-                head_fallback = (u, dur, hdrs)
+            if verdict == "head_ok":
+                if head_fallback is None:
+                    head_fallback = (u, dur, hdrs)
+                if client_tok:
+                    # YouTube byte-caps the entire session token, so skip redundant probes for the same client.
+                    capped_clients.add(client_tok)
         return None, head_fallback
 
     def _extract_stream_info(
-        self, track_path: str, *, fresh_session: bool = False
+        self, track_path: str, *, fresh_session: bool = False, expected_clen: int | None = None
     ) -> tuple[str, float, dict[str, str], bool]:
         """Extract and verify a stream URL -> (url, duration, headers, full_range_ok)."""
         is_yt = bool(extract_video_id(track_path))
@@ -817,7 +879,7 @@ class YTMusicClient:
                 if isinstance(info, dict):
                     if info.get("entries"):
                         info = next((e for e in info["entries"] if e), None) or info
-                    picked, head_fb = self._pick_working_format(info)
+                    picked, head_fb = self._pick_working_format(info, expected_clen=expected_clen)
                     if picked is not None:
                         return picked[0], picked[1], picked[2], True
                     if head_fb is not None and best_fallback is None:
@@ -850,7 +912,7 @@ class YTMusicClient:
                 )
                 info2 = retry_ydl.extract_info(track_path, download=False)
                 if isinstance(info2, dict):
-                    picked2, head_fb2 = self._pick_working_format(info2)
+                    picked2, head_fb2 = self._pick_working_format(info2, expected_clen=expected_clen)
                     if picked2 is not None:
                         return picked2[0], picked2[1], picked2[2], True
                     if head_fb2 is not None:
@@ -960,7 +1022,7 @@ class YTMusicClient:
         return self._get_cached_url(self._cache_key(track_path)) is not None
 
     def resolve_stream_info(
-        self, track_path: str, *, force_fresh: bool = False
+        self, track_path: str, *, force_fresh: bool = False, expected_clen: int | None = None
     ) -> tuple[str, float, dict[str, str], bool]:
         """Resolve track_path -> (media_url, duration_secs, http_headers, was_cached)."""
         track_path = (track_path or "").strip()
@@ -1008,7 +1070,9 @@ class YTMusicClient:
                 raise RuntimeError("concurrent stream resolution failed")
 
         try:
-            url, dur, hdrs, full_ok = self._extract_stream_info(track_path, fresh_session=force_fresh)
+            url, dur, hdrs, full_ok = self._extract_stream_info(
+                track_path, fresh_session=force_fresh, expected_clen=expected_clen
+            )
             if full_ok:
                 self._store_cached_url(key, url, dur, hdrs)
             return url, dur, hdrs, False

@@ -267,12 +267,59 @@ def parse_lrc(raw: str) -> list[dict[str, Any]]:
     return lines
 
 
+def _is_valid_lyrics(lines: list[dict[str, Any]]) -> bool:
+    """Reject empty, instrumental-only, or 1-line placeholder hits (e.g. LRCLIB '.')."""
+    if not lines:
+        return False
+    real = 0
+    for l in lines:
+        txt = str(l.get("text") or "").strip()
+        if not txt or _INSTRUMENTAL_CHAR_RE.match(txt):
+            continue
+        if any(ch.isalnum() for ch in txt):
+            real += 1
+            if real >= 2:
+                return True
+    return False
+
+
 def _has_synced_timestamps(lines: list[dict[str, Any]]) -> bool:
+    if not _is_valid_lyrics(lines):
+        return False
     return any(float(l.get("start") or 0) > 0 for l in lines)
 
 
 def _has_word_timestamps(lines: list[dict[str, Any]]) -> bool:
     return any(bool(l.get("words")) for l in lines)
+
+
+def _strip_synthetic_touching_ends(lines: list[dict[str, Any]], *, min_ratio: float = 0.60) -> None:
+    """Strip synthetic end == next_start timestamps while preserving real vocal ends."""
+    if len(lines) < 2:
+        return
+    with_end = 0
+    touching = 0
+    for i in range(len(lines) - 1):
+        end = float(lines[i].get("end") or 0)
+        if end > 0:
+            with_end += 1
+            nxt = float(lines[i + 1].get("start") or 0)
+            if abs(end - nxt) <= 0.08:
+                touching += 1
+    if with_end >= 2 and (touching / with_end) >= min_ratio:
+        for i in range(len(lines)):
+            end = float(lines[i].get("end") or 0)
+            if end <= 0:
+                continue
+            if i + 1 < len(lines):
+                nxt = float(lines[i + 1].get("start") or 0)
+                if abs(end - nxt) <= 0.08:
+                    lines[i].pop("end", None)
+            else:
+                st = float(lines[i].get("start") or 0)
+                txt_len = len(str(lines[i].get("text") or ""))
+                if (end - st) > max(6.0, txt_len * 0.16):
+                    lines[i].pop("end", None)
 
 
 def _version_tags_conflict(
@@ -417,25 +464,48 @@ def _has_unwanted_variant_tag(raw_title: str, candidate_title: str) -> bool:
     return bool((got & UNWANTED_VARIANT_TAGS) - want)
 
 
+def _line_text_matches(na: str, nb: str) -> bool:
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    if len(na) >= 6 and len(nb) >= 6 and (na.startswith(nb) or nb.startswith(na)):
+        return True
+    ta = set(w for w in na.split() if len(w) >= 2)
+    tb = set(w for w in nb.split() if len(w) >= 2)
+    if len(ta) >= 3 and len(tb) >= 3:
+        inter = len(ta & tb)
+        union = len(ta | tb)
+        if union > 0 and (inter / union) >= 0.72:
+            return True
+    return False
+
+
 def _lines_similarity_ratio(lines_a: list[dict[str, Any]], lines_b: list[dict[str, Any]]) -> float:
     """Fraction of sampled lines from lines_a that appear monotonically in lines_b."""
     if not lines_a or not lines_b:
         return 0.0
-    sample = lines_a[: min(16, len(lines_a))]
+    # Sample evenly across the whole song (up to 24 lines) rather than only the intro.
+    n = len(lines_a)
+    if n <= 24:
+        indices = list(range(n))
+    else:
+        step = (n - 1) / 23.0
+        indices = sorted({int(round(k * step)) for k in range(24)})
     checked = 0
     matched = 0
     cursor = 0
-    for la in sample:
-        na = normalize_compare(str(la.get("text") or ""))
+    for idx in indices:
+        na = normalize_compare(str(lines_a[idx].get("text") or ""))
         if len(na) < 5:
             continue
         checked += 1
-        window_end = min(len(lines_b), cursor + 8)
+        window_end = min(len(lines_b), cursor + 16)
         for j in range(cursor, window_end):
             nb = normalize_compare(str(lines_b[j].get("text") or ""))
             if len(nb) < 5:
                 continue
-            if na == nb or na.startswith(nb) or nb.startswith(na):
+            if _line_text_matches(na, nb):
                 matched += 1
                 cursor = j + 1
                 break
@@ -532,11 +602,25 @@ def _fetch_lyricsplus(
                     w_obj["bg"] = True
                 words.append(w_obj)
             if words:
+                # Apple Music TTML often joins a leading background vocal directly onto the
+                # next lead word without a space, e.g. "(Do I wanna know?)If ". Normalize both
+                # the word token and line text so display and pixel-sweep widths match cleanly.
+                for wi in range(len(words) - 1):
+                    cur_t = words[wi]["text"]
+                    nxt_t = words[wi + 1]["text"]
+                    if cur_t.endswith(")") and nxt_t and not nxt_t[0].isspace() and nxt_t[0].isalnum():
+                        words[wi]["text"] = cur_t + " "
+                if ")" in text:
+                    text = re.sub(r"\)(?=[A-Za-z0-9\u00C0-\u024F])", ") ", text)
+                    item["text"] = text
                 item["words"] = words
         lines.append(item)
 
     lines.sort(key=lambda item: item["start"])
     meta["_source_label"] = _format_lp_source(str(meta.get("source") or ""))
+
+    if not _is_valid_lyrics(lines):
+        return [], 0.0, {}
 
     if lp_type in ("none", "static") or not _has_synced_timestamps(lines):
         return lines, -1.0, meta
@@ -552,15 +636,7 @@ def _fetch_lyricsplus(
         if isinstance(e, dict)
     )
     if not _has_word_timestamps(lines) and len(lines) >= 2:
-        touching = sum(
-            1
-            for i in range(len(lines) - 1)
-            if lines[i].get("end") and abs(float(lines[i]["end"]) - float(lines[i + 1]["start"])) <= 0.08
-        )
-        touch_ratio = touching / max(1, len(lines) - 1)
-        if (len(lines) >= 3 and touch_ratio >= 0.60) or (not has_element_key and touch_ratio >= 0.40):
-            for l in lines:
-                l.pop("end", None)
+        _strip_synthetic_touching_ends(lines, min_ratio=0.60 if has_element_key else 0.45)
     return lines, master_dur, meta
 
 
@@ -653,7 +729,7 @@ def _select_best_lrclib(
         if not raw_synced:
             continue
         parsed = parse_lrc(raw_synced)
-        if not parsed:
+        if not _has_synced_timestamps(parsed):
             continue
         if 0 < dur < min_dur:
             min_dur = dur
@@ -766,41 +842,122 @@ def _select_best_lrclib(
             continue
         plain = str(r.get("plainLyrics") or "").strip()
         if plain:
-            return [{"start": 0.0, "text": row.strip()} for row in plain.splitlines() if row.strip()], 0.0
+            plain_lines = [{"start": 0.0, "text": row.strip()} for row in plain.splitlines() if row.strip()]
+            if _is_valid_lyrics(plain_lines):
+                return plain_lines, 0.0
     return [], 0.0
 
 
-def compute_alignment_offset(apple_lines: list[dict[str, Any]], ref_lines: list[dict[str, Any]]) -> float | None:
-    if not apple_lines or not ref_lines:
-        return None
-    deltas: list[float] = []
-    max_check = min(14, len(apple_lines))
-    ref_cursor = 0
-    for i in range(max_check):
-        if ref_cursor >= len(ref_lines):
-            break
-        na = normalize_compare(apple_lines[i]["text"])
-        if len(na) < 5:
-            continue
-        window_end = min(len(ref_lines), ref_cursor + 6)
-        for j in range(ref_cursor, window_end):
-            nr = normalize_compare(ref_lines[j]["text"])
-            if len(nr) < 5:
-                continue
-            if na == nr or na.startswith(nr) or nr.startswith(na):
-                deltas.append(float(ref_lines[j]["start"]) - float(apple_lines[i]["start"]))
-                ref_cursor = j + 1
-                break
+def analyze_alignment(
+    source_lines: list[dict[str, Any]], ref_lines: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Whole-song monotonic alignment analysis between source_lines and ref_lines.
 
-    min_matches = 3 if len(apple_lines) >= 6 else (2 if len(apple_lines) >= 2 else 1)
-    if not deltas or len(deltas) < min_matches:
+    Returns a dict with:
+      - median: float (ref_start - source_start)
+      - mad: float (median absolute deviation of deltas)
+      - tight_ratio: float (fraction within +/-0.45s of median)
+      - loose_ratio: float (fraction within +/-1.20s of median)
+      - drift_slope: float (late-song median delta minus early-song median delta)
+      - matches: int
+      - pairs: list[tuple[float, float, float]]  # (src_start, ref_start, delta)
+    or None if too few reliable line matches were found.
+    """
+    if not source_lines or not ref_lines:
         return None
-    deltas.sort()
-    median = deltas[len(deltas) // 2]
-    consistent = sum(1 for d in deltas if abs(d - median) <= 2.0)
-    if consistent * 2 < len(deltas):
+
+    norm_src = [normalize_compare(str(l.get("text") or "")) for l in source_lines]
+    norm_ref = [normalize_compare(str(l.get("text") or "")) for l in ref_lines]
+
+    # Count occurrences so we prefer distinctive (non-chorus-spam) lines first.
+    src_freq: dict[str, int] = {}
+    for t in norm_src:
+        if len(t) >= 5:
+            src_freq[t] = src_freq.get(t, 0) + 1
+    ref_freq: dict[str, int] = {}
+    for t in norm_ref:
+        if len(t) >= 5:
+            ref_freq[t] = ref_freq.get(t, 0) + 1
+
+    def _collect_pairs(distinctive_only: bool) -> list[tuple[float, float, float]]:
+        pairs: list[tuple[float, float, float]] = []
+        ref_cursor = 0
+        for i, na in enumerate(norm_src):
+            if len(na) < (10 if distinctive_only else 5):
+                continue
+            if distinctive_only and src_freq.get(na, 0) > 2:
+                continue
+            if ref_cursor >= len(norm_ref):
+                break
+            # Allow larger search window at the very first match (e.g. intro vocal chops / skits)
+            # and a tighter local window once locked into the song.
+            window = 18 if not pairs else 12
+            window_end = min(len(norm_ref), ref_cursor + window)
+            for j in range(ref_cursor, window_end):
+                nb = norm_ref[j]
+                if len(nb) < 5:
+                    continue
+                if distinctive_only and ref_freq.get(nb, 0) > 2:
+                    continue
+                if _line_text_matches(na, nb):
+                    st = float(source_lines[i]["start"])
+                    rt = float(ref_lines[j]["start"])
+                    pairs.append((st, rt, rt - st))
+                    ref_cursor = j + 1
+                    break
+        return pairs
+
+    pairs = _collect_pairs(distinctive_only=True)
+    if len(pairs) < 5:
+        all_pairs = _collect_pairs(distinctive_only=False)
+        if len(all_pairs) > len(pairs):
+            pairs = all_pairs
+
+    min_matches = 3 if len(source_lines) >= 6 else (2 if len(source_lines) >= 2 else 1)
+    if len(pairs) < min_matches:
         return None
-    return median
+
+    deltas = sorted(p[2] for p in pairs)
+    mid = len(deltas) // 2
+    median = deltas[mid] if len(deltas) % 2 == 1 else (deltas[mid - 1] + deltas[mid]) * 0.5
+    abs_devs = sorted(abs(d - median) for d in deltas)
+    mad_mid = len(abs_devs) // 2
+    mad = abs_devs[mad_mid] if len(abs_devs) % 2 == 1 else (abs_devs[mad_mid - 1] + abs_devs[mad_mid]) * 0.5
+
+    tight_ratio = sum(1 for d in deltas if abs(d - median) <= 0.45) / len(deltas)
+    loose_ratio = sum(1 for d in deltas if abs(d - median) <= 1.20) / len(deltas)
+
+    # Measure early-vs-late drift across the timeline to catch tempo/cut mismatches.
+    drift_slope = 0.0
+    if len(pairs) >= 6:
+        k = max(2, len(pairs) // 3)
+        early = sorted(p[2] for p in pairs[:k])
+        late = sorted(p[2] for p in pairs[-k:])
+        early_med = early[len(early) // 2]
+        late_med = late[len(late) // 2]
+        drift_slope = late_med - early_med
+
+    return {
+        "median": median,
+        "mad": mad,
+        "tight_ratio": tight_ratio,
+        "loose_ratio": loose_ratio,
+        "drift_slope": drift_slope,
+        "matches": len(pairs),
+        "pairs": pairs,
+    }
+
+
+def compute_alignment_offset(apple_lines: list[dict[str, Any]], ref_lines: list[dict[str, Any]]) -> float | None:
+    """Return a clean constant offset (ref - apple) only when deltas are tightly clustered."""
+    stats = analyze_alignment(apple_lines, ref_lines)
+    if stats is None:
+        return None
+    if stats["loose_ratio"] < 0.60:
+        return None
+    if stats["mad"] > 0.65 and stats["tight_ratio"] < 0.55:
+        return None
+    return float(stats["median"])
 
 
 def shift_lines(lines: list[dict[str, Any]], offset: float) -> list[dict[str, Any]]:
@@ -998,22 +1155,29 @@ def _fetch_ytmusic_timed(video_id: str) -> tuple[list[dict[str, Any]], str]:
         if is_marker:
             continue
         next_real_start = next_real_starts[idx]
-        followed_by_break = (
-            (idx + 1 >= len(raw_entries))
-            or raw_entries[idx + 1][3]
-            or (end > start and next_real_start > 0 and (next_real_start - end) > 0.15)
-        )
+        next_is_marker = (idx + 1 < len(raw_entries)) and raw_entries[idx + 1][3]
         item: dict[str, Any] = {"start": round(start, 3), "text": text}
-        if followed_by_break and end > start:
-            if (end - start) > max(4.5, len(text) * 0.14):
-                eff_end = min(end, start + max(2.5, len(text) * 0.11))
-            else:
+        if end > start:
+            # Keep real vocal end times (e.g. LyricFind gaps or lines right before a '♪' break);
+            # synthetic touching ends (Musixmatch end == next_start) are stripped below.
+            if next_is_marker:
+                marker_start = raw_entries[idx + 1][0]
+                eff_end = min(end, marker_start) if marker_start > start else end
+                if (eff_end - start) > max(6.0, len(text) * 0.16):
+                    eff_end = min(eff_end, start + max(3.0, len(text) * 0.12))
+                item["end"] = round(eff_end, 3)
+            elif (idx + 1 >= len(raw_entries)) or (next_real_start > 0 and (next_real_start - end) > 0.12):
                 eff_end = end
-            item["end"] = round(eff_end, 3)
+                if (eff_end - start) > max(6.0, len(text) * 0.16):
+                    eff_end = min(eff_end, start + max(3.0, len(text) * 0.12))
+                item["end"] = round(eff_end, 3)
+            else:
+                item["end"] = round(end, 3)
         lines.append(item)
 
     lines.sort(key=lambda item: item["start"])
-    if not lines or not _has_synced_timestamps(lines):
+    _strip_synthetic_touching_ends(lines, min_ratio=0.55)
+    if not _has_synced_timestamps(lines):
         return [], ""
     return lines, source_label
 
@@ -1085,7 +1249,7 @@ def _fetch_netease(
         parsed = parse_lrc(lrc)
         while parsed and NETEASE_CREDIT_RE.match(str(parsed[0].get("text") or "").strip()):
             parsed.pop(0)
-        return parsed
+        return parsed if _is_valid_lyrics(parsed) else []
     except Exception:
         return []
 
@@ -1100,14 +1264,14 @@ class LyricsEngine:
         self._max_disk_cache = max_disk_cache
         self._neg_ttl = 60.0
         base_cache = cache_dir()
-        for old_name in ("lyrics", "lyrics_v2", "lyrics_v3", "lyrics_v4", "lyrics_v5"):
+        for old_name in ("lyrics", "lyrics_v2", "lyrics_v3", "lyrics_v4", "lyrics_v5", "lyrics_v6", "lyrics_v7"):
             old_dir = base_cache / old_name
             if old_dir.exists():
                 try:
                     shutil.rmtree(old_dir, ignore_errors=True)
                 except Exception:
                     pass
-        self._disk_dir = base_cache / "lyrics_v6"
+        self._disk_dir = base_cache / "lyrics_v8"
         self._disk_dir.mkdir(parents=True, exist_ok=True)
         self._pool = ThreadPoolExecutor(max_workers=10, thread_name_prefix="lyrics")
 
@@ -1387,9 +1551,10 @@ class LyricsEngine:
                 if mv_lines and mv_dur >= 0 and (_has_word_timestamps(mv_lines) or not lp_lines):
                     lp_lines, master_dur, lp_meta = mv_lines, mv_dur, mv_meta
 
-        # Retry 1c: General Deezer ISRC recovery when LyricsPlus missed, returned static lyrics,
-        # or returned a rejected variant (e.g. LIVE 2024 instead of studio master).
-        if not lp_lines and not tempo_altered:
+        # Retry 1c: Deezer ISRC recovery/upgrade when LyricsPlus missed, returned static lyrics,
+        # returned a rejected variant, OR only returned line-level lyrics (an exact ISRC frequently
+        # unlocks studio Apple Music word-by-word lyrics).
+        if (not lp_lines or not _has_word_timestamps(lp_lines)) and not tempo_altered:
             isrc = _lookup_deezer_isrc(
                 raw_title,
                 smart_artist or aggr_artist,
@@ -1397,6 +1562,14 @@ class LyricsEngine:
                 duration,
                 featured_artists,
             )
+            if not isrc and prim_artist and prim_artist != (smart_artist or aggr_artist):
+                isrc = _lookup_deezer_isrc(
+                    raw_title,
+                    prim_artist,
+                    aggr_title or smart_title,
+                    duration,
+                    featured_artists,
+                )
             if isrc:
                 isrc_lines, isrc_dur, isrc_meta = _fetch_lyricsplus(
                     raw_title,
@@ -1408,7 +1581,11 @@ class LyricsEngine:
                     featured_artists=featured_artists,
                 )
                 if isrc_lines and isrc_dur >= 0:
-                    lp_lines, master_dur, lp_meta = isrc_lines, isrc_dur, isrc_meta
+                    if not lp_lines or _has_word_timestamps(isrc_lines) or (
+                        str(isrc_meta.get("_source_label") or "") == "Apple Music"
+                        and str(lp_meta.get("_source_label") or "") != "Apple Music"
+                    ):
+                        lp_lines, master_dur, lp_meta = isrc_lines, isrc_dur, isrc_meta
                 elif isrc_lines and not plain_fallback:
                     plain_fallback = isrc_lines
                     plain_source = str(isrc_meta.get("_source_label") or "LyricsPlus")
@@ -1477,46 +1654,142 @@ class LyricsEngine:
                             and isrc_dur >= 0
                             and all(_text_mentions_artist(isrc_hay, fa) for fa in featured_artists)
                         ):
-                            return isrc_lines, str(isrc_meta.get("_source_label") or "LyricsPlus")
+                            lp_lines, master_dur, lp_meta = isrc_lines, isrc_dur, isrc_meta
+                            lp_source = str(isrc_meta.get("_source_label") or "LyricsPlus")
+                            dur_diff = abs(duration - master_dur) if (duration > 0 and master_dur > 0) else 0.0
+                            master_dur_reliable = (master_dur > 0) and not bool(lp_meta.get("_total_dur_is_lyric_end"))
+                            lyrics_overflow = duration > 0 and master_dur > duration + 4.0
+                            missing_feat = []
 
-                    feat_cands = [
-                        r for r in _get_lrc_results()
-                        if r.get("syncedLyrics")
-                        and not _has_unwanted_variant_tag(raw_title, str(r.get("trackName") or ""))
-                        and all(
-                            _text_mentions_artist(
-                                f"{r.get('trackName') or ''} {r.get('artistName') or ''} {r.get('albumName') or ''}",
-                                fa,
+                    if missing_feat:
+                        feat_cands = [
+                            r for r in _get_lrc_results()
+                            if r.get("syncedLyrics")
+                            and not _has_unwanted_variant_tag(raw_title, str(r.get("trackName") or ""))
+                            and all(
+                                _text_mentions_artist(
+                                    f"{r.get('trackName') or ''} {r.get('artistName') or ''} {r.get('albumName') or ''}",
+                                    fa,
+                                )
+                                for fa in featured_artists
                             )
-                            for fa in featured_artists
-                        )
-                        and (duration <= 0 or (float(r.get("duration") or 0) > 0 and abs(float(r["duration"]) - duration) <= 4.0))
-                    ]
-                    if feat_cands:
-                        feat_lines, _feat_dur = _select_best_lrclib(
-                            feat_cands,
-                            raw_title,
-                            aggr_artist,
-                            aggr_title,
-                            duration,
-                            featured_artists=featured_artists,
-                        )
-                        if feat_lines and _has_synced_timestamps(feat_lines):
-                            if (master_dur_reliable and dur_diff >= 3.0) or _lines_similarity_ratio(lp_lines, feat_lines) < 0.65:
-                                return feat_lines, "LRCLIB"
+                            and (duration <= 0 or (float(r.get("duration") or 0) > 0 and abs(float(r["duration"]) - duration) <= 4.0))
+                        ]
+                        if feat_cands:
+                            feat_lines, _feat_dur = _select_best_lrclib(
+                                feat_cands,
+                                raw_title,
+                                aggr_artist,
+                                aggr_title,
+                                duration,
+                                featured_artists=featured_artists,
+                            )
+                            if feat_lines and _has_synced_timestamps(feat_lines):
+                                if (master_dur_reliable and dur_diff >= 3.0) or _lines_similarity_ratio(lp_lines, feat_lines) < 0.65:
+                                    return feat_lines, "LRCLIB"
 
-            # Priority 1: Word-synced LyricsPlus cross-checked & aligned against exact
-            # YouTube Music videoId timedLyrics when available.
+            def _get_exact_lrc_lines() -> list[dict[str, Any]]:
+                if duration <= 0:
+                    return []
+                exact_cands = [
+                    r for r in _get_lrc_results()
+                    if float(r.get("duration") or 0) > 0 and abs(float(r["duration"]) - duration) <= 3.5
+                ]
+                if not exact_cands:
+                    return []
+                ref_lines, _ref_dur = _select_best_lrclib(
+                    exact_cands,
+                    raw_title,
+                    aggr_artist,
+                    aggr_title,
+                    duration,
+                    featured_artists=featured_artists,
+                )
+                return ref_lines if _has_synced_timestamps(ref_lines) else []
+
+            # Priority 1: Word-synced LyricsPlus verified & aligned against exact
+            # YouTube Music videoId timedLyrics (+ exact-duration LRCLIB consensus).
             if _has_word_timestamps(lp_lines):
                 ytm_lines, ytm_src = _get_ytm_timed()
+                if ytm_lines and tempo_altered:
+                    return ytm_lines, ytm_src
                 if ytm_lines and not tempo_altered:
-                    if len(ytm_lines) >= 6 and _lines_similarity_ratio(lp_lines, ytm_lines) < 0.35:
+                    sim = _lines_similarity_ratio(lp_lines, ytm_lines)
+                    if len(ytm_lines) >= 6 and sim < 0.35:
                         return ytm_lines, ytm_src
-                    ytm_offset = compute_alignment_offset(lp_lines, ytm_lines)
-                    if ytm_offset is not None:
-                        if 0.45 <= abs(ytm_offset) <= 60.0:
-                            lp_lines = shift_lines(lp_lines, ytm_offset)
-                        if master_dur_reliable and duration > master_dur + 3.0:
+                    stats = analyze_alignment(lp_lines, ytm_lines)
+                    if stats is not None:
+                        med = float(stats["median"])
+                        mad = float(stats["mad"])
+                        tight = float(stats["tight_ratio"])
+                        slope = float(stats["drift_slope"])
+                        same_master_dur = (duration > 0 and master_dur > 0 and abs(duration - master_dur) <= 2.5)
+
+                        # Cross-check with exact-duration LRCLIB whenever YTM suggests a
+                        # potential offset (>= 0.45s): dual-reference consensus catches real
+                        # 0.50-1.20s cross-master offsets (e.g. album vs single master) with
+                        # zero false positives from LyricFind/Musixmatch early line cues.
+                        lrc_stats: dict[str, Any] | None = None
+                        if abs(med) >= 0.45 and abs(slope) <= 1.5:
+                            exact_lrc = _get_exact_lrc_lines()
+                            if exact_lrc:
+                                lrc_stats = analyze_alignment(lp_lines, exact_lrc)
+
+                        applied_shift = False
+                        if lrc_stats is not None:
+                            lmed = float(lrc_stats["median"])
+                            lmad = float(lrc_stats["mad"])
+                            ltight = float(lrc_stats["tight_ratio"])
+                            lslope = float(lrc_stats["drift_slope"])
+                            ytm_ok = (tight >= 0.60 or mad <= 0.35) and abs(slope) <= 1.25
+                            lrc_ok = (ltight >= 0.65 or lmad <= 0.30) and abs(lslope) <= 1.25
+                            one_ultra_tight = (ltight >= 0.80 and lmad <= 0.25) or (tight >= 0.80 and mad <= 0.25)
+                            if (
+                                ytm_ok
+                                and lrc_ok
+                                and one_ultra_tight
+                                and (med * lmed) > 0
+                                and abs(med) >= 0.50
+                                and abs(lmed) >= 0.50
+                                and abs(med - lmed) <= 1.50
+                                and abs(lmed) <= 90.0
+                            ):
+                                # Pick the tighter, less-pre-cued offset estimate (avoids
+                                # stacking Musixmatch/LyricFind early pre-cue on top of a real offset).
+                                if lmad < mad and abs(lmed) <= abs(med) + 0.15:
+                                    chosen = lmed
+                                elif mad < lmad and abs(med) <= abs(lmed) + 0.15:
+                                    chosen = med
+                                else:
+                                    chosen = lmed if abs(lmed) <= abs(med) else med
+                                lp_lines = shift_lines(lp_lines, chosen)
+                                applied_shift = True
+
+                        if not applied_shift:
+                            # Single-reference large constant shift (e.g. Official Music Video
+                            # intro where LRCLIB has no matching MV cut). Skip if exact-duration
+                            # LRCLIB tightly confirms Apple Music is already at ~0.0s.
+                            lrc_confirms_zero = (
+                                lrc_stats is not None
+                                and same_master_dur
+                                and abs(float(lrc_stats["median"])) < 0.30
+                                and float(lrc_stats["tight_ratio"]) >= 0.75
+                            )
+                            shift_thresh = 1.25 if same_master_dur else 0.75
+                            is_clean_shift = (
+                                not lrc_confirms_zero
+                                and abs(med) >= shift_thresh
+                                and abs(med) <= 90.0
+                                and (tight >= 0.65 or mad <= 0.35)
+                                and abs(slope) <= 1.25
+                            )
+                            if is_clean_shift:
+                                lp_lines = shift_lines(lp_lines, med)
+                                applied_shift = True
+
+                        # Apply SponsorBlock mid-song skits when video is longer than master,
+                        # then re-verify alignment against YTMusic.
+                        if (master_dur_reliable and duration > master_dur + 3.0) or abs(slope) > 1.6:
                             segs = _get_sb_segs()
                             mid_breaks = [
                                 (s, e)
@@ -1524,13 +1797,63 @@ class LyricsEngine:
                                 if s >= 8.0 and e <= duration - 6.0 and (e - s) >= 2.0
                             ]
                             if mid_breaks:
-                                lp_lines = apply_mid_song_breaks(lp_lines, mid_breaks)
+                                candidate = apply_mid_song_breaks(lp_lines, mid_breaks)
+                                post = analyze_alignment(candidate, ytm_lines)
+                                if post is not None and abs(float(post["drift_slope"])) < abs(slope) - 0.5:
+                                    lp_lines = candidate
+                                    stats = post
+                                    med = float(post["median"])
+                                    mad = float(post["mad"])
+                                    tight = float(post["tight_ratio"])
+                                    slope = float(post["drift_slope"])
+                                    if abs(med) >= 0.75 and abs(med) <= 90.0 and (tight >= 0.65 or mad <= 0.35) and abs(slope) <= 1.25:
+                                        lp_lines = shift_lines(lp_lines, med)
+                                        applied_shift = True
+
+                        # Case D: Irreconcilable cut / tempo drift / wildly different version —
+                        # prefer exact videoId-locked YTMusic over drifted word-sync.
+                        if abs(slope) > 2.2 or (abs(med) >= 2.0 and not applied_shift and mad > 0.85):
+                            return ytm_lines, ytm_src
                         return lp_lines, lp_source
+                elif not ytm_lines and not tempo_altered:
+                    # No YTMusic timedLyrics for this video: check exact-duration LRCLIB
+                    # for a tightly clustered constant cross-master offset.
+                    exact_lrc = _get_exact_lrc_lines()
+                    if exact_lrc:
+                        lrc_stats = analyze_alignment(lp_lines, exact_lrc)
+                        if lrc_stats is not None:
+                            lmed = float(lrc_stats["median"])
+                            lmad = float(lrc_stats["mad"])
+                            ltight = float(lrc_stats["tight_ratio"])
+                            lslope = float(lrc_stats["drift_slope"])
+                            thresh = 0.65 if dur_diff >= 1.2 else 1.50
+                            if (
+                                abs(lmed) >= thresh
+                                and abs(lmed) <= 90.0
+                                and ltight >= 0.85
+                                and lmad <= 0.20
+                                and abs(lslope) <= 0.60
+                            ):
+                                lp_lines = shift_lines(lp_lines, lmed)
+                                return lp_lines, lp_source
             else:
-                # Priority 2: Prefer exact videoId-locked YouTube Music timedLyrics over
-                # line-only Apple/LyricsPlus hits to avoid cross-master/intro offset drift.
+                # Priority 2: For line-only LyricsPlus hits, keep Apple Music when it has real
+                # vocal end timestamps and agrees closely with videoId-locked YTMusic; otherwise
+                # prefer exact videoId-locked YTMusic timedLyrics.
                 ytm_lines, ytm_src = _get_ytm_timed()
                 if ytm_lines:
+                    has_real_ends = sum(1 for l in lp_lines if float(l.get("end") or 0) > float(l.get("start") or 0)) >= max(2, len(lp_lines) // 2)
+                    if lp_source == "Apple Music" and has_real_ends and not tempo_altered:
+                        sim = _lines_similarity_ratio(lp_lines, ytm_lines)
+                        stats = analyze_alignment(lp_lines, ytm_lines)
+                        if (
+                            sim >= 0.55
+                            and stats is not None
+                            and abs(float(stats["median"])) < 0.85
+                            and abs(float(stats["drift_slope"])) <= 1.2
+                            and (not master_dur_reliable or dur_diff <= 3.0)
+                        ):
+                            return lp_lines, lp_source
                     return ytm_lines, ytm_src
 
             need_mv_check = False

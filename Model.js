@@ -366,6 +366,29 @@ function findActiveLyricIndex(lines, posSec) {
   return at
 }
 
+// Compute the exact timestamp after which a lyric line should clear from the
+// bar during long instrumental breaks (works for both explicit `end` times and
+// Musixmatch/LRCLIB lines where `end` is omitted).
+function lineClearAt(line, nextStart) {
+  if (!line || !line.text) return 0
+  var start = Number(line.start || 0)
+  var end = Number(line.end || 0)
+  var ns = Number(nextStart || 0)
+  if (end > start) {
+    var longGap = (ns <= start) || (ns - end > 3.5)
+    return longGap ? (end + 1.2) : 0
+  }
+  var textLen = String(line.text).length
+  var estEnd = start + Math.max(3.2, Math.min(7.5, textLen * 0.13))
+  if (ns <= start) {
+    return estEnd + 1.2
+  }
+  if (ns - estEnd > 4.0) {
+    return estEnd + 1.2
+  }
+  return 0
+}
+
 // Compute the exact pixel sweep width for a lyric line using pre-measured
 // per-word pixel bounds [{start, end, xStart, xEnd}] when available.
 function linePixelSweep(line, wordPixelSegs, rawTextWidth, posSec, nextStart, trackDuration) {
@@ -383,11 +406,15 @@ function linePixelSweep(line, wordPixelSegs, rawTextWidth, posSec, nextStart, tr
         we = Math.max(ws, we)
       }
       if (ws > prevWs) prevWs = ws
+      var segLen = Number(seg.textLen || 0)
       if (i + 1 < wordPixelSegs.length) {
         var nextWs = Number(wordPixelSegs[i + 1].start || 0)
-        if (nextWs > ws && we > nextWs) we = nextWs
+        if (we <= ws && nextWs > ws) {
+          we = Math.min(nextWs, ws + Math.max(0.22, Math.min(0.9, segLen * 0.09)))
+        } else if (nextWs > ws && we > nextWs) {
+          we = nextWs
+        }
       } else {
-        var segLen = Number(seg.textLen || 0)
         if (segLen >= 2 && (we - ws) < 0.14) {
           var smoothSegDur = Math.max(0.35, Math.min(1.4, segLen * 0.095))
           we = ws + smoothSegDur
@@ -442,19 +469,22 @@ function lineWordProgress(line, posSec, nextStart, trackDuration) {
           we = Math.max(ws, we)
         }
         if (ws > prevWs) prevWs = ws
+        var wlen = lens[k]
         if (k + 1 < words.length) {
           var nextWs = Number(words[k + 1].start || start)
-          if (nextWs > ws && we > nextWs) we = nextWs
+          if (we <= ws && nextWs > ws) {
+            we = Math.min(nextWs, ws + Math.max(0.22, Math.min(0.9, wlen * 0.09)))
+          } else if (nextWs > ws && we > nextWs) {
+            we = nextWs
+          }
         } else {
-          var lastLen = lens[k]
-          if (lastLen >= 2 && (we - ws) < 0.14) {
-            var smoothWordDur = Math.max(0.35, Math.min(1.4, lastLen * 0.095))
+          if (wlen >= 2 && (we - ws) < 0.14) {
+            var smoothWordDur = Math.max(0.35, Math.min(1.4, wlen * 0.095))
             we = ws + smoothWordDur
           }
         }
         if (ns > ws && we > ns) we = ns
         else if (ns <= ws && Number(trackDuration || 0) > ws && we > Number(trackDuration)) we = Number(trackDuration)
-        var wlen = lens[k]
         if (posSec <= ws) {
           return clamp(acc / totalLen, 0, 1)
         }

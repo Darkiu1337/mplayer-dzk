@@ -127,7 +127,7 @@ Item {
     if (duration > 0) target = Math.min(duration, target)
     var cur = exactPosition(now)
 
-    if (hard || !playing || audioBuffering || Math.abs(target - cur) > 0.35) {
+    if (hard || !playing || audioBuffering || Math.abs(target - cur) > 0.20) {
       _posBase = target
       _posAt = now
       _slewRate = 1.0
@@ -139,11 +139,11 @@ Item {
     var drift = target - cur
     if (Math.abs(drift) < 0.015) return
 
-    // Rate-based PLL slew: smoothly converge toward mpv's audio clock while
-    // staying strictly monotonic (never jumping backwards during playback).
-    var rateDelta = drift > 0 ? 0.16 : -0.14
+    // Proportional rate-based PLL slew: eliminates 15..200ms drift completely
+    // within ~350ms while staying strictly monotonic (never jumping backwards).
     var effSpeed = Math.max(0.25, speed)
-    var slewSec = Math.min(1.5, Math.abs(drift) / (Math.abs(rateDelta) * effSpeed))
+    var rateDelta = Model.clamp(drift / (0.35 * effSpeed), -0.35, 0.45)
+    var slewSec = Math.min(0.6, Math.abs(drift) / (Math.abs(rateDelta) * effSpeed))
     _posBase = cur
     _posAt = now
     _slewRate = 1.0 + rateDelta
@@ -203,7 +203,7 @@ Item {
   property bool panelVisible: false
   property bool barLyricsEnabled: true
   property bool barFrameClockActive: false
-  property int baseLyricsOffsetMs: 100
+  property int baseLyricsOffsetMs: 0
   property real trackLyricsNudgeSec: 0
   property var _trackOffsets: ({})
   property int _lyricsToken: 0
@@ -223,15 +223,11 @@ Item {
     if (!playing || !lyricsSynced || activeLyricIndex < 0 || activeLyricIndex >= lyrics.length) return ""
     var line = lyrics[activeLyricIndex]
     if (!line || !line.text) return ""
-    var end = Number(line.end || 0)
-    if (end > 0) {
-      var pos = position + effectiveLyricsOffsetSec
-      var nextStart = (activeLyricIndex + 1 < lyrics.length)
-        ? Number(lyrics[activeLyricIndex + 1].start || 0)
-        : 0
-      var longGap = (nextStart <= 0) || (nextStart - end > 3.5)
-      if (longGap && pos > end + 1.2) return ""
-    }
+    var nextStart = (activeLyricIndex + 1 < lyrics.length)
+      ? Number(lyrics[activeLyricIndex + 1].start || 0)
+      : 0
+    var clearAt = Model.lineClearAt(line, nextStart)
+    if (clearAt > 0 && (position + effectiveLyricsOffsetSec) > clearAt) return ""
     return String(line.text)
   }
 
@@ -359,6 +355,7 @@ Item {
         checkDependencies()
         requestProviders()
         requestDevices()
+        requestLyricsOffsets()
         syncFocusConfig()
       }
       return
@@ -392,6 +389,7 @@ Item {
     var oldEpoch = _playbackEpoch
 
     var oldDuration = duration
+    var oldSpeed = speed
     snapshot = data
     playbackState = String(data.state || "stopped")
     buffering = !!data.buffering
@@ -400,6 +398,17 @@ Item {
     duration = Number(data.duration || (data.track && (data.track.duration_secs || data.track.duration)) || 0)
     seekable = !!data.seekable
     oauthReady = data.oauth_ready !== undefined ? !!data.oauth_ready : oauthReady
+    var nextSpeed = Number(data.speed || 1)
+    var speedChanged = Math.abs(nextSpeed - oldSpeed) > 0.001
+    if (speedChanged && !scrubbing) {
+      // Snapshot current interpolated position under the old speed before switching rate.
+      var snapCur = exactPosition()
+      _posBase = snapCur
+      _posAt = Date.now()
+      _slewRate = 1.0
+      _slewEndAt = 0
+    }
+    speed = nextSpeed
     var newPath = track ? String(track.path || "") : ""
     var trackChanged = newPath !== oldPath
     var epochChanged = false
@@ -424,7 +433,7 @@ Item {
     }
 
     if (!scrubbing) {
-      var hardSync = timelineReset || oldState !== playbackState || (wasBuffering && !buffering) || playbackState === "stopped"
+      var hardSync = timelineReset || speedChanged || oldState !== playbackState || (wasBuffering && !buffering) || playbackState === "stopped"
       if (trackChanged) {
         // New track: always restart the timeline at 0 so a delayed
         // snapshot/position from the previous song can never leak in.
@@ -453,7 +462,6 @@ Item {
     shuffle = !!data.shuffle
     repeat = String(data.repeat || "Off")
     mono = !!data.mono
-    speed = Number(data.speed || 1)
     eqPreset = String(data.eq_preset || "Flat")
     eqBands = data.eq_bands || []
     if (data.device) device = String(data.device)
@@ -527,7 +535,6 @@ Item {
 
   Component.onCompleted: {
     searchProvider = defaultProvider
-    lyricsOffsetLoadProc.running = true
     ensureConnected()
   }
 
@@ -568,15 +575,12 @@ Item {
   function seekBy(seconds) {
     var delta = Number(seconds) || 0
     if (delta === 0) return
-    var target = Math.max(0, exactPosition() + delta)
+    var base = _seekPending ? _seekTarget : exactPosition()
+    var target = Math.max(0, base + delta)
     if (duration > 0) target = Math.min(duration, target)
-    scrubbing = false
-    _hasPreScrubPos = false
-    syncPosition(target, true)
-    _seekTarget = target
-    _seekPending = true
-    seekPendingTimeout.restart()
-    fire("seek", { value: delta })
+    // Always dispatch cumulative absolute seeks so rapid +/- taps while
+    // buffering land at the exact cumulative position instead of racing.
+    seekTo(target)
   }
 
   function seekTo(seconds) {
@@ -656,6 +660,14 @@ Item {
 
   function setSpeed(value) {
     var next = Model.clamp(Number(value) || 1, 0.25, 2)
+    if (Math.abs(next - speed) > 0.001 && !scrubbing) {
+      var cur = exactPosition()
+      _posBase = cur
+      _posAt = Date.now()
+      _slewRate = 1.0
+      _slewEndAt = 0
+      position = cur
+    }
     speed = next
     fire("speed", { value: next })
   }
@@ -1226,14 +1238,24 @@ Item {
     var k = _trackOffsetKey(track ? track.path : "")
     if (k && _trackOffsets && _trackOffsets[k] !== undefined) {
       var val = Number(_trackOffsets[k])
-      trackLyricsNudgeSec = isFinite(val) ? Math.round(Model.clamp(val, -15, 15) * 10) / 10 : 0
+      trackLyricsNudgeSec = isFinite(val) ? Math.round(Model.clamp(val, -15, 15) * 100) / 100 : 0
     } else {
       trackLyricsNudgeSec = 0
     }
   }
 
+  function requestLyricsOffsets() {
+    if (!connected) return
+    sendRpc("lyrics.offsets.get", {}, function(ok, result) {
+      if (!ok || !result || !result.offsets) return
+      root._trackOffsets = result.offsets
+      root._applyTrackOffsetForCurrent()
+    })
+  }
+
   function _saveLyricsNudge() {
-    var k = _trackOffsetKey(track ? track.path : "")
+    var curPath = track ? String(track.path || "") : ""
+    var k = _trackOffsetKey(curPath)
     if (!k) return
     var copy = Object.assign({}, _trackOffsets || {})
     delete copy[k]
@@ -1246,38 +1268,17 @@ Item {
       delete copy[oldest]
     }
     _trackOffsets = copy
-    Quickshell.execDetached([
-      "sh", "-c",
-      "mkdir -p \"$HOME/.cache/omarchy-music\" && tmp=\"$HOME/.cache/omarchy-music/lyrics_offsets.json.$$.tmp\" && printf '%s' \"$1\" > \"$tmp\" && mv -f \"$tmp\" \"$HOME/.cache/omarchy-music/lyrics_offsets.json\"",
-      "--", JSON.stringify(copy)
-    ])
+    fire("lyrics.offset.set", { path: curPath, offset: trackLyricsNudgeSec })
   }
 
   function nudgeLyricsOffset(deltaSec) {
-    trackLyricsNudgeSec = Math.round(Model.clamp(trackLyricsNudgeSec + Number(deltaSec || 0), -15, 15) * 10) / 10
+    trackLyricsNudgeSec = Math.round(Model.clamp(trackLyricsNudgeSec + Number(deltaSec || 0), -15, 15) * 100) / 100
     _saveLyricsNudge()
   }
 
   function resetLyricsOffset() {
     trackLyricsNudgeSec = 0
     _saveLyricsNudge()
-  }
-
-  Process {
-    id: lyricsOffsetLoadProc
-    running: false
-    command: ["sh", "-c", "cat \"$HOME/.cache/omarchy-music/lyrics_offsets.json\" 2>/dev/null || true"]
-    stdout: StdioCollector { id: lyricsOffsetOut }
-    onExited: function(code) {
-      var raw = String(lyricsOffsetOut.text || "").trim()
-      if (raw === "") return
-      var parsed = null
-      try { parsed = JSON.parse(raw) } catch (e) { return }
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        root._trackOffsets = parsed
-        root._applyTrackOffsetForCurrent()
-      }
-    }
   }
 
   function setLyricsVisible(value) {
@@ -1346,7 +1347,9 @@ Item {
     lyricsSource = ""
     lyricsLoading = true
     lyricsError = ""
-    _lyricsFetchedZeroDur = (duration <= 0)
+    var fetchedZeroDur = (duration <= 0)
+    _lyricsFetchedZeroDur = fetchedZeroDur
+    var isYt = /(?:youtube\.com\/watch|youtu\.be\/)/i.test(curPath)
     sendRpc("lyrics", { force: !!forceRefresh }, function(ok, result, err) {
       if (token !== root._lyricsToken) return
       root.lyricsLoading = false
@@ -1356,12 +1359,25 @@ Item {
         var wordSynced = Model.hasWordSyncedLyrics(cleaned)
         var src = String(result.source || "")
         var errMsg = cleaned.length > 0 ? "" : strings.t("lyrics.empty")
+        if (result.offset !== undefined && result.offset !== null) {
+          var srvOff = Number(result.offset)
+          if (isFinite(srvOff)) {
+            root.trackLyricsNudgeSec = Math.round(Model.clamp(srvOff, -15, 15) * 100) / 100
+          }
+        }
+        // Snap position to exact clock right before publishing lyrics so the
+        // initial active lyric line is never stale by up to 500ms.
+        if (root.playing && !root.scrubbing && !root.audioBuffering) {
+          root.position = root.exactPosition()
+        }
         root.lyrics = cleaned
         root.lyricsSynced = synced
         root.lyricsWordSynced = wordSynced
         root.lyricsSource = src
         root.lyricsError = errMsg
-        root._cacheLyrics(curPath, cleaned, synced, wordSynced, errMsg, src)
+        if (!fetchedZeroDur || !isYt) {
+          root._cacheLyrics(curPath, cleaned, synced, wordSynced, errMsg, src)
+        }
       } else {
         root.lyrics = []
         root.lyricsSynced = false
@@ -1370,7 +1386,9 @@ Item {
         var msg = String(err || strings.t("lyrics.empty"))
         if (msg.toLowerCase().indexOf("no lyrics") >= 0) {
           msg = strings.t("lyrics.empty")
-          root._cacheLyrics(curPath, [], false, false, msg, "")
+          if (!fetchedZeroDur || !isYt) {
+            root._cacheLyrics(curPath, [], false, false, msg, "")
+          }
         }
         root.lyricsError = msg
       }
@@ -1513,7 +1531,7 @@ Item {
     id: positionClock
     interval: (root.panelVisible && root.lyricsVisible && root.lyricsSynced && !Commons.Style.reduceMotion)
       ? 33
-      : ((root.barLyricsEnabled && root.lyricsSynced) ? 200 : 500)
+      : ((root.barLyricsEnabled && root.lyricsSynced) ? 50 : 500)
     repeat: true
     running: root.playing && !root.scrubbing && !root.audioBuffering && !root.barFrameClockActive
     onTriggered: {

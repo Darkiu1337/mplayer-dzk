@@ -27,7 +27,7 @@
       "autoHideControls": true,
       "showBarLyrics": true,
       "maxBarLyricWidth": 380,
-      "lyricsOffsetMs": 100,
+      "lyricsOffsetMs": 0,
       "showProgress": true,
       "showEqualizer": true,
       "hideWhenIdle": false,
@@ -100,7 +100,7 @@
         "min": -3000,
         "max": 3000,
         "step": 50,
-        "defaultValue": 100
+        "defaultValue": 0
       },
       {
         "key": "showProgress",

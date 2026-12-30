@@ -27,7 +27,7 @@ from audio_focus import AudioFocusMonitor
 from lyrics import LyricsEngine
 from mpv_client import EQ_PRESETS, MpvClient, legacy_db_to_percent
 from mpris import MprisBridge
-from net import config_dir, install_ipv4_preference, runtime_dir
+from net import cache_dir, config_dir, install_ipv4_preference, runtime_dir
 from stream_proxy import StreamProxy
 from ytmusic import YTMusicClient, extract_video_id
 
@@ -83,6 +83,7 @@ class MusicDaemon:
         self._favorites: list[dict[str, Any]] = []
         self._fav_paths: set[str] = set()
         self._history: list[dict[str, Any]] = []
+        self._lyrics_offsets: dict[str, float] = {}
         self._load_persisted()
 
         # Android-style audio focus (pause when other media/audio plays)
@@ -157,6 +158,46 @@ class MusicDaemon:
     def _history_path(self) -> Path:
         return config_dir() / "history.json"
 
+    def _lyrics_offsets_path(self) -> Path:
+        return cache_dir() / "lyrics_offsets.json"
+
+    def _track_offset_key(self, path: str) -> str:
+        p = str(path or "").strip()
+        if not p:
+            return ""
+        vid = extract_video_id(p)
+        return f"yt:{vid}" if vid else p
+
+    def _get_track_offset(self, path: str) -> float:
+        key = self._track_offset_key(path)
+        if not key:
+            return 0.0
+        with self._state_lock:
+            val = self._lyrics_offsets.get(key, 0.0)
+        try:
+            return round(max(-15.0, min(15.0, float(val))), 2)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _set_track_offset(self, path: str, offset_sec: float) -> float:
+        key = self._track_offset_key(path)
+        if not key:
+            return 0.0
+        val = round(max(-15.0, min(15.0, float(offset_sec))), 2)
+        with self._state_lock:
+            self._lyrics_offsets.pop(key, None)
+            if abs(val) >= 0.01:
+                self._lyrics_offsets[key] = val
+            while len(self._lyrics_offsets) > 200:
+                oldest = next(iter(self._lyrics_offsets))
+                del self._lyrics_offsets[oldest]
+            copy = dict(self._lyrics_offsets)
+        try:
+            self._bg_pool.submit(self._atomic_write_json, self._lyrics_offsets_path(), copy)
+        except RuntimeError:
+            pass
+        return val if abs(val) >= 0.01 else 0.0
+
     def _atomic_write_json(self, path: Path, data: Any, indent: int | None = None) -> None:
         with self._persist_lock:
             try:
@@ -180,6 +221,21 @@ class MusicDaemon:
                 hist = json.loads(self._history_path().read_text("utf-8"))
                 if isinstance(hist, list):
                     self._history = hist[:200]
+        except Exception:
+            pass
+        try:
+            if self._lyrics_offsets_path().exists():
+                offs = json.loads(self._lyrics_offsets_path().read_text("utf-8"))
+                if isinstance(offs, dict):
+                    cleaned_offs: dict[str, float] = {}
+                    for k, v in offs.items():
+                        try:
+                            fv = round(max(-15.0, min(15.0, float(v))), 2)
+                            if abs(fv) >= 0.01:
+                                cleaned_offs[str(k)] = fv
+                        except (TypeError, ValueError):
+                            continue
+                    self._lyrics_offsets = cleaned_offs
         except Exception:
             pass
         try:
@@ -444,12 +500,25 @@ class MusicDaemon:
 
         if not force_fresh_url:
             self._focus.mark_overridden()
+            # Start fetching current track lyrics immediately in parallel with yt-dlp resolution
+            # whenever duration is already known (or non-YouTube track).
+            known_dur = float(track.get("duration_secs") or 0)
+            if path and (known_dur > 0 or not extract_video_id(path)):
+                self._lyrics.prefetch(
+                    artist=str(track.get("artist") or ""),
+                    title=str(track.get("title") or ""),
+                    track_path=path,
+                    duration=known_dur,
+                    album=str(track.get("album") or ""),
+                )
         self._emit_state()
         self._save_state_async()
 
-        def _refresh_upstream() -> tuple[str, dict[str, str]] | None:
+        def _refresh_upstream(expected_len: int | None = None) -> tuple[str, dict[str, str]] | None:
             try:
-                new_url, _dur, new_hdrs, _cached = self._ytm.resolve_stream_info(path, force_fresh=True)
+                new_url, _dur, new_hdrs, _cached = self._ytm.resolve_stream_info(
+                    path, force_fresh=True, expected_clen=expected_len
+                )
                 return new_url, new_hdrs
             except Exception:
                 return None
@@ -1081,6 +1150,18 @@ class MusicDaemon:
             with self._state_lock:
                 return {"history": self._history[:limit]}
 
+        if op == "lyrics.offsets.get":
+            with self._state_lock:
+                return {"offsets": dict(self._lyrics_offsets)}
+
+        if op == "lyrics.offset.set":
+            path = str(p.get("path") or "")
+            if not path:
+                with self._state_lock:
+                    path = str((self._current_track or {}).get("path") or "")
+            val = self._set_track_offset(path, float(p.get("offset") or 0.0))
+            return {"ok": True, "offset": val}
+
         if op == "lyrics":
             with self._state_lock:
                 track = dict(self._current_track) if self._current_track else None
@@ -1089,17 +1170,18 @@ class MusicDaemon:
                 raise ValueError("no lyrics found")
             if dur <= 0:
                 dur = float(track.get("duration_secs") or 0)
+            track_path = str(track.get("path") or "")
             lines, source = self._lyrics.lookup_with_meta(
                 artist=str(track.get("artist") or ""),
                 title=str(track.get("title") or ""),
-                track_path=str(track.get("path") or ""),
+                track_path=track_path,
                 duration=dur,
                 album=str(track.get("album") or ""),
                 force=bool(p.get("force")),
             )
             if not lines:
                 raise ValueError("no lyrics found")
-            return {"lyrics": lines, "source": source}
+            return {"lyrics": lines, "source": source, "offset": self._get_track_offset(track_path)}
 
         raise ValueError(f"unknown operation: {op}")
 
